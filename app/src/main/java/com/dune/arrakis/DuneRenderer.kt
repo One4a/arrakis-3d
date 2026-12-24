@@ -10,6 +10,7 @@ import java.nio.ShortBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
@@ -47,7 +48,8 @@ class DuneRenderer(
         val camYaw: Float = 0f,
         val regionName: String = "HAGGA SOUTH BASIN",
         val nearbyPrompt: String = "",
-        val toastText: String = ""
+        val toastText: String = "",
+        val fps: Int = 60
     )
 
     @Volatile var hudState = HudState(bestSpice = initialBest)
@@ -99,6 +101,11 @@ class DuneRenderer(
     private var elapsed = 0f
     private var lastFrameNs = 0L
 
+    // Live FPS tracker
+    private var fpsAccum = 0f
+    private var fpsFrames = 0
+    private var currentFps = 60
+
     // Shai-Hulud state
     private var wormActive = false
     private var wormX = 0f
@@ -109,9 +116,12 @@ class DuneRenderer(
 
     private val nodes = WorldGen.createInitialNodes()
 
-    // Wind-blown sand dust
+    // Single-draw-call batched desert dust particles (48 triangles in 1 VBO!)
     private val dustCount = 48
     private val dustPos = FloatArray(dustCount * 3)
+    private val dustFloats = FloatArray(dustCount * 3 * 10)
+    private lateinit var dustVBuf: FloatBuffer
+    private var dustVbo = 0
 
     // Matrices
     private val projMatrix = FloatArray(16)
@@ -138,28 +148,35 @@ class DuneRenderer(
     private var uSunDir = 0
     private var uCamPos = 0
 
-    // Dual-Tier LOD Terrain (Inner detail 44x44 + Outer horizon 36x36 = ~560m visible span!)
-    private val innerN = 44
-    private val innerCell = 2.8f
+    // Dual-Tier LOD Terrain with ping-pong VBOs (zero glBufferSubData pipeline stalls)
+    private val innerN = 40
+    private val innerCell = 3.1f
     private val innerVertCount = innerN * innerN
     private val innerIndexCount = (innerN - 1) * (innerN - 1) * 6
     private val innerFloats = FloatArray(innerVertCount * 10)
     private lateinit var innerVBuf: FloatBuffer
-    private var innerVbo = 0
+    private val innerVbos = IntArray(2)
+    private var innerVboIdx = 0
     private var innerIbo = 0
     private var lastInnerX = Int.MIN_VALUE
     private var lastInnerZ = Int.MIN_VALUE
 
-    private val outerN = 36
-    private val outerCell = 16.0f
+    private val outerN = 34
+    private val outerCell = 16.5f
     private val outerVertCount = outerN * outerN
     private val outerIndexCount = (outerN - 1) * (outerN - 1) * 6
     private val outerFloats = FloatArray(outerVertCount * 10)
     private lateinit var outerVBuf: FloatBuffer
-    private var outerVbo = 0
+    private val outerVbos = IntArray(2)
+    private var outerVboIdx = 0
     private var outerIbo = 0
     private var lastOuterX = Int.MIN_VALUE
     private var lastOuterZ = Int.MIN_VALUE
+
+    // Reusable scratch arrays for fast zero-GC terrain builds
+    private val gridHeights = FloatArray(innerN * innerN)
+    private val gridRocks = FloatArray(innerN * innerN)
+    private val sampleOut = FloatArray(2)
 
     // Sculpted meshes
     private class Mesh(val vbo: Int, val count: Int)
@@ -189,7 +206,6 @@ class DuneRenderer(
     private lateinit var stilltentMesh: Mesh
     private lateinit var wormSegMesh: Mesh
     private lateinit var wormHeadMesh: Mesh
-    private lateinit var dustMoteMesh: Mesh
 
     private val sunX = 0.50f
     private val sunY = 0.36f
@@ -253,23 +269,32 @@ class DuneRenderer(
         uSunDir = GLES30.glGetUniformLocation(worldProg, "uSunDir")
         uCamPos = GLES30.glGetUniformLocation(worldProg, "uCamPos")
 
-        // Dual-Tier Terrain Buffers
-        val tIds = IntArray(4)
-        GLES30.glGenBuffers(4, tIds, 0)
-        innerVbo = tIds[0]; innerIbo = tIds[1]
-        outerVbo = tIds[2]; outerIbo = tIds[3]
+        // Ping-pong Terrain Buffers + Batched Dust Buffer
+        val bIds = IntArray(7)
+        GLES30.glGenBuffers(7, bIds, 0)
+        innerVbos[0] = bIds[0]; innerVbos[1] = bIds[1]; innerIbo = bIds[2]
+        outerVbos[0] = bIds[3]; outerVbos[1] = bIds[4]; outerIbo = bIds[5]
+        dustVbo = bIds[6]
 
         innerVBuf = ByteBuffer.allocateDirect(innerFloats.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, innerVbo)
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, innerFloats.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        for (v in innerVbos) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, v)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, innerFloats.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        }
         uploadGridIndices(innerIbo, innerN)
 
         outerVBuf = ByteBuffer.allocateDirect(outerFloats.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, outerVbo)
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, outerFloats.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        for (v in outerVbos) {
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, v)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, outerFloats.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        }
         uploadGridIndices(outerIbo, outerN)
 
-        // Build sculpted meshes
+        dustVBuf = ByteBuffer.allocateDirect(dustFloats.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, dustVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, dustFloats.size * 4, null, GLES30.GL_DYNAMIC_DRAW)
+
+        // Build sculpted static meshes
         torsoMesh = createMesh(MeshBuilder.buildTorso())
         headHoodMesh = createMesh(MeshBuilder.buildHeadHood())
         shoulderMesh = createMesh(MeshBuilder.buildShoulderPad())
@@ -296,7 +321,6 @@ class DuneRenderer(
         stilltentMesh = createMesh(MeshBuilder.buildStilltent())
         wormSegMesh = createMesh(MeshBuilder.buildWormSegment())
         wormHeadMesh = createMesh(MeshBuilder.buildWormMaw())
-        dustMoteMesh = createMesh(MeshBuilder.buildDustMote())
 
         resetPlayer(startGame = false)
         initDust()
@@ -327,13 +351,22 @@ class DuneRenderer(
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES30.glViewport(0, 0, width, height)
         aspect = width.toFloat() / height.coerceAtLeast(1).toFloat()
-        Matrix.perspectiveM(projMatrix, 0, fovDeg, aspect, 0.35f, 360f)
+        Matrix.perspectiveM(projMatrix, 0, fovDeg, aspect, 0.35f, 340f)
     }
 
     override fun onDrawFrame(gl: GL10?) {
         val now = System.nanoTime()
-        val dt = ((now - lastFrameNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+        val rawDt = (now - lastFrameNs) / 1_000_000_000f
         lastFrameNs = now
+        val dt = rawDt.coerceIn(0.001f, 0.05f)
+
+        fpsFrames++
+        fpsAccum += rawDt.coerceIn(0.001f, 0.5f)
+        if (fpsAccum >= 0.5f) {
+            currentFps = (fpsFrames / fpsAccum).roundToInt().coerceIn(1, 120)
+            fpsFrames = 0
+            fpsAccum = 0f
+        }
 
         if (pendingStart) {
             pendingStart = false
@@ -372,9 +405,9 @@ class DuneRenderer(
 
     private fun initDust() {
         for (i in 0 until dustCount) {
-            dustPos[i * 3] = playerX + (Random.nextFloat() - 0.5f) * 34f
-            dustPos[i * 3 + 1] = playerY + Random.nextFloat() * 7f
-            dustPos[i * 3 + 2] = playerZ + (Random.nextFloat() - 0.5f) * 34f
+            dustPos[i * 3] = playerX + (Random.nextFloat() - 0.5f) * 32f
+            dustPos[i * 3 + 1] = playerY + Random.nextFloat() * 6.5f
+            dustPos[i * 3 + 2] = playerZ + (Random.nextFloat() - 0.5f) * 32f
         }
     }
 
@@ -386,15 +419,16 @@ class DuneRenderer(
     private fun updateGame(dt: Float) {
         elapsed += dt
 
-        // Wind-blown sand dust particles
         for (i in 0 until dustCount) {
             val base = i * 3
             dustPos[base] += 4.6f * dt
             dustPos[base + 2] += 1.6f * dt
-            if (hypot(dustPos[base] - playerX, dustPos[base + 2] - playerZ) > 22f) {
-                dustPos[base] = playerX + (Random.nextFloat() - 0.5f) * 36f
-                dustPos[base + 2] = playerZ + (Random.nextFloat() - 0.5f) * 36f
-                dustPos[base + 1] = WorldGen.getHeight(dustPos[base], dustPos[base + 2]) + 0.5f + Random.nextFloat() * 5.5f
+            val dx = dustPos[base] - playerX
+            val dz = dustPos[base + 2] - playerZ
+            if (dx * dx + dz * dz > 484f) {
+                dustPos[base] = playerX + (Random.nextFloat() - 0.5f) * 34f
+                dustPos[base + 2] = playerZ + (Random.nextFloat() - 0.5f) * 34f
+                dustPos[base + 1] = playerY + 0.5f + Random.nextFloat() * 6.0f
             }
         }
 
@@ -416,7 +450,6 @@ class DuneRenderer(
             if (toastTimer <= 0f) toastText = ""
         }
 
-        // Camera orbit
         val dyaw = pendingYawDelta
         val dpitch = pendingPitchDelta
         pendingYawDelta = 0f
@@ -424,7 +457,6 @@ class DuneRenderer(
         camYaw += dyaw
         camPitch = (camPitch + dpitch).coerceIn(-0.18f, 0.90f)
 
-        // Jump & Suspensor Belt Glide
         if (pendingJump) {
             pendingJump = false
             if (grounded) {
@@ -439,7 +471,6 @@ class DuneRenderer(
             suspensor = (suspensor + dt * 32f).coerceAtMost(100f)
         }
 
-        // Movement relative to camera yaw
         val fwdX = sin(camYaw)
         val fwdZ = -cos(camYaw)
         val rightX = cos(camYaw)
@@ -482,36 +513,38 @@ class DuneRenderer(
         var nextX = (playerX + moveX * dt).coerceIn(-lim, lim)
         var nextZ = (playerZ + moveZ * dt).coerceIn(-lim, lim)
 
-        // Solid collision against mesas, crags, and windtrap bases (arches are pass-through!)
-        for (lm in WorldGen.landmarks) {
-            if (lm.type == WorldGen.LandmarkType.ARCH) continue
+        var inShade = false
+        for (i in WorldGen.landmarks.indices) {
+            val lm = WorldGen.landmarks[i]
             val dx = nextX - lm.x
             val dz = nextZ - lm.z
+            val dSq = dx * dx + dz * dz
+            val shadeR = if (lm.type == WorldGen.LandmarkType.ARCH) 6.5f else lm.radius + 4.0f
+            if (dSq < shadeR * shadeR) inShade = true
+
+            if (lm.type == WorldGen.LandmarkType.ARCH) continue
             val colR = when (lm.type) {
                 WorldGen.LandmarkType.MESA -> lm.radius * 0.88f
                 WorldGen.LandmarkType.WINDTRAP -> lm.radius * 1.0f
                 else -> lm.radius * 0.85f
             } + 0.6f
-            val dSq = dx * dx + dz * dz
-            if (dSq < colR * colR && dSq > 1e-5f) {
-                val baseH = WorldGen.getHeight(lm.x, lm.z)
-                if (playerY < baseH + lm.height * 0.9f) {
-                    val d = sqrt(dSq)
-                    nextX = lm.x + (dx / d) * colR
-                    nextZ = lm.z + (dz / d) * colR
-                }
+            if (dSq < colR * colR && dSq > 1e-5f && playerY < lm.y + lm.height * 0.9f) {
+                val d = sqrt(dSq)
+                nextX = lm.x + (dx / d) * colR
+                nextZ = lm.z + (dz / d) * colR
             }
         }
         playerX = nextX
         playerZ = nextZ
 
-        // Vertical physics
         val gravity = if (gliding) 3.6f else 23.0f
         velY -= gravity * dt
         if (gliding && velY < -2.1f) velY = -2.1f
         playerY += velY * dt
 
-        val groundY = WorldGen.getHeight(playerX, playerZ)
+        WorldGen.sampleHeightAndRock(playerX, playerZ, sampleOut)
+        val groundY = sampleOut[0]
+        val onRock = sampleOut[1] > 0.34f
         if (playerY <= groundY) {
             playerY = groundY
             velY = 0f
@@ -520,24 +553,31 @@ class DuneRenderer(
 
         updateTerrainIfNeeded()
 
-        // Biome & shade checks
-        val onRock = WorldGen.rockFactor(playerX, playerZ) > 0.34f
-        var inShade = false
-        for (lm in WorldGen.landmarks) {
-            val shadeR = if (lm.type == WorldGen.LandmarkType.ARCH) 6.5f else lm.radius + 4.0f
-            if (hypot(playerX - lm.x, playerZ - lm.z) < shadeR) {
-                inShade = true
-                break
+        var nearby: WorldGen.WorldNode? = null
+        var bestDistSq = 25f
+        for (i in nodes.indices) {
+            val n = nodes[i]
+            if (!n.active) {
+                n.respawnTimer -= dt
+                if (n.respawnTimer <= 0f) n.active = true
+                continue
             }
-        }
-        for (n in nodes) {
-            if (n.type == WorldGen.NodeType.SHELTER && hypot(playerX - n.x, playerZ - n.z) < 5.5f) {
-                inShade = true
-                water = (water + dt * 12f).coerceAtMost(100f)
+            val dx = playerX - n.x
+            val dz = playerZ - n.z
+            val dSq = dx * dx + dz * dz
+            if (n.type == WorldGen.NodeType.SHELTER) {
+                if (dSq < 30.25f) {
+                    inShade = true
+                    water = (water + dt * 12f).coerceAtMost(100f)
+                }
+                continue
+            }
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq
+                nearby = n
             }
         }
 
-        // Hydration & heat
         if (inShade) {
             heat = (heat - dt * 18f).coerceAtLeast(0f)
             water = (water - dt * 0.25f).coerceAtLeast(0f)
@@ -551,23 +591,6 @@ class DuneRenderer(
         if (water <= 0f) {
             triggerDeath("CLAIMED BY DEHYDRATION")
             return
-        }
-
-        // Nodes proximity & harvest
-        var nearby: WorldGen.WorldNode? = null
-        var bestDist = 5.0f
-        for (n in nodes) {
-            if (!n.active) {
-                n.respawnTimer -= dt
-                if (n.respawnTimer <= 0f) n.active = true
-                continue
-            }
-            if (n.type == WorldGen.NodeType.SHELTER) continue
-            val d = hypot(playerX - n.x, playerZ - n.z)
-            if (d < bestDist) {
-                bestDist = d
-                nearby = n
-            }
         }
 
         val prompt = when (nearby?.type) {
@@ -611,7 +634,7 @@ class DuneRenderer(
             pendingBuild = false
             if (salvage >= 3) {
                 salvage -= 3
-                nodes.add(WorldGen.WorldNode(WorldGen.NodeType.SHELTER, playerX, playerZ))
+                nodes.add(WorldGen.WorldNode(WorldGen.NodeType.SHELTER, playerX, playerZ, groundY))
                 nodesSnapshot = nodes.toList()
                 showToast("STILLTENT DEPLOYED (SHADE & WATER REFILL)")
             } else {
@@ -619,7 +642,6 @@ class DuneRenderer(
             }
         }
 
-        // Shai-Hulud Sandworm vibration & chase
         if (!wormActive) {
             if (onRock) {
                 wormThreat = (wormThreat - dt * 0.28f).coerceAtLeast(0f)
@@ -707,39 +729,42 @@ class DuneRenderer(
             camYaw = camYaw,
             regionName = WorldGen.getRegionName(playerX, playerZ),
             nearbyPrompt = prompt,
-            toastText = toastText
+            toastText = toastText,
+            fps = currentFps
         )
     }
 
     private fun updateTerrainIfNeeded() {
-        // 1. Inner high-detail terrain (updates every 2.8m)
+        // Stagger updates: never rebuild inner & outer grids on the exact same frame!
         val ixSnap = floor(playerX / innerCell).toInt()
         val izSnap = floor(playerZ / innerCell).toInt()
         if (ixSnap != lastInnerX || izSnap != lastInnerZ) {
             lastInnerX = ixSnap
             lastInnerZ = izSnap
+            innerVboIdx = 1 - innerVboIdx
             fillTerrainGrid(
                 floats = innerFloats,
                 vbuf = innerVBuf,
-                vbo = innerVbo,
+                vbo = innerVbos[innerVboIdx],
                 n = innerN,
                 cell = innerCell,
                 centerX = ixSnap * innerCell,
                 centerZ = izSnap * innerCell,
                 isOuter = false
             )
+            return
         }
 
-        // 2. Outer horizon terrain (updates only every 16m, covers 560m across!)
         val oxSnap = (playerX / outerCell).roundToInt()
         val ozSnap = (playerZ / outerCell).roundToInt()
         if (oxSnap != lastOuterX || ozSnap != lastOuterZ) {
             lastOuterX = oxSnap
             lastOuterZ = ozSnap
+            outerVboIdx = 1 - outerVboIdx
             fillTerrainGrid(
                 floats = outerFloats,
                 vbuf = outerVBuf,
-                vbo = outerVbo,
+                vbo = outerVbos[outerVboIdx],
                 n = outerN,
                 cell = outerCell,
                 centerX = oxSnap * outerCell,
@@ -762,26 +787,55 @@ class DuneRenderer(
         val half = (n / 2) * cell
         val originX = centerX - half
         val originZ = centerZ - half
-        val norm = FloatArray(3)
-        var idx = 0
 
+        // Pass 1: single-pass height & rock sampling (1 call per vertex instead of 6!)
+        var k = 0
         for (iz in 0 until n) {
             val wz = originZ + iz * cell
             for (ix in 0 until n) {
                 val wx = originX + ix * cell
-                var wy = WorldGen.getHeight(wx, wz)
-                val rock = WorldGen.rockFactor(wx, wz)
-                WorldGen.getNormal(wx, wz, norm)
+                WorldGen.sampleHeightAndRock(wx, wz, sampleOut)
+                gridHeights[k] = sampleOut[0]
+                gridRocks[k] = sampleOut[1]
+                k++
+            }
+        }
+
+        // Pass 2: fast grid-neighbor normals + vertex packing
+        val invTwoCell = 2f * cell
+        var idx = 0
+        k = 0
+        for (iz in 0 until n) {
+            val wz = originZ + iz * cell
+            val zPrev = if (iz > 0) iz - 1 else 0
+            val zNext = if (iz < n - 1) iz + 1 else n - 1
+            for (ix in 0 until n) {
+                val wx = originX + ix * cell
+                val xPrev = if (ix > 0) ix - 1 else 0
+                val xNext = if (ix < n - 1) ix + 1 else n - 1
+
+                val hL = gridHeights[iz * n + xPrev]
+                val hR = gridHeights[iz * n + xNext]
+                val hD = gridHeights[zPrev * n + ix]
+                val hU = gridHeights[zNext * n + ix]
+                var nx = hL - hR
+                var ny = invTwoCell
+                var nz = hD - hU
+                val len = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
+                nx /= len; ny /= len; nz /= len
+
+                var wy = gridHeights[k]
+                val rock = gridRocks[k]
+                k++
 
                 if (!isOuter) {
-                    // Skirt drop on very outer edge of inner grid to hide LOD stitch
-                    if (ix == 0 || ix == n - 1 || iz == 0 || iz == n - 1) {
-                        wy -= 1.8f
-                    }
+                    if (ix == 0 || ix == n - 1 || iz == 0 || iz == n - 1) wy -= 1.8f
                 } else {
-                    // Depress outer mesh slightly inside inner-grid footprint so zero Z-fighting
-                    val d = hypot(wx - centerX, wz - centerZ)
-                    if (d < 52f) {
+                    val dx = wx - centerX
+                    val dz = wz - centerZ
+                    val dSq = dx * dx + dz * dz
+                    if (dSq < 2704f) {
+                        val d = sqrt(dSq)
                         val t = ((52f - d) / 10f).coerceIn(0f, 1f)
                         wy -= 1.5f * t
                     }
@@ -799,9 +853,9 @@ class DuneRenderer(
                 floats[idx++] = wx
                 floats[idx++] = wy
                 floats[idx++] = wz
-                floats[idx++] = norm[0]
-                floats[idx++] = norm[1]
-                floats[idx++] = norm[2]
+                floats[idx++] = nx
+                floats[idx++] = ny
+                floats[idx++] = nz
                 floats[idx++] = sr * (1f - rock) + rr * rock
                 floats[idx++] = sg * (1f - rock) + rg * rock
                 floats[idx++] = sb * (1f - rock) + rb * rock
@@ -810,10 +864,10 @@ class DuneRenderer(
         }
 
         vbuf.position(0)
-        vbuf.put(floats)
+        vbuf.put(floats, 0, idx)
         vbuf.position(0)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
-        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, floats.size * 4, vbuf)
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, idx * 4, vbuf)
     }
 
     private fun renderScene() {
@@ -841,59 +895,44 @@ class DuneRenderer(
         Matrix.setLookAtM(viewMatrix, 0, camX, camY, camZ, lookX, lookY, lookZ, 0f, 1f, 0f)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
-        // Exact camera basis for procedural sky dome
-        var fx = lookX - camX; var fy = lookY - camY; var fz = lookZ - camZ
-        val fLen = sqrt(fx * fx + fy * fy + fz * fz).coerceAtLeast(1e-5f)
-        fx /= fLen; fy /= fLen; fz /= fLen
-        var rx = -fz; var ry = 0f; var rz = fx
-        val rLen = sqrt(rx * rx + rz * rz).coerceAtLeast(1e-5f)
-        rx /= rLen; rz /= rLen
-        val ux = ry * fz - rz * fy
-        val uy = rz * fx - rx * fz
-        val uz = rx * fy - ry * fx
+        val tanHalfFov = tan((fovDeg * 0.5f) * PI.toFloat() / 180f)
+        val cullSlope = aspect * tanHalfFov * 1.25f + 0.30f
 
-        // 1. Arrakis Sky Dome
-        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
-        GLES30.glDepthMask(false)
-        GLES30.glUseProgram(skyProg)
-        GLES30.glUniform3f(uSkyFwd, fx, fy, fz)
-        GLES30.glUniform3f(uSkyRight, rx, ry, rz)
-        GLES30.glUniform3f(uSkyUp, ux, uy, uz)
-        GLES30.glUniform1f(uSkyAspect, aspect)
-        GLES30.glUniform1f(uSkyTanHalfFov, tan((fovDeg * 0.5f) * PI.toFloat() / 180f))
-        GLES30.glUniform3f(uSkySunDir, sunX, sunY, sunZ)
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, skyVbo)
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
-        GLES30.glDepthMask(true)
-        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        fun inViewCone(wx: Float, wz: Float, maxDistSq: Float, margin: Float): Boolean {
+            val dx = wx - camX
+            val dz = wz - camZ
+            if (dx * dx + dz * dz > maxDistSq) return false
+            val fDot = dx * fwdX + dz * fwdZ
+            if (fDot < -margin) return false
+            val rDot = abs(dx * rightX + dz * rightZ)
+            return rDot <= fDot * cullSlope + margin
+        }
 
-        // 2. World Pass
+        // 1. World Pass FIRST so hardware Early-Z skips occluded sky pixels!
         GLES30.glUseProgram(worldProg)
         GLES30.glUniform3f(uSunDir, sunX, sunY, sunZ)
         GLES30.glUniform3f(uCamPos, camX, camY, camZ)
 
-        // 2a. Dual-Tier Terrain (Inner detail + Outer horizon out to ~280m)
+        // 1a. Dual-Tier Terrain
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
         GLES30.glUniformMatrix4fv(uMvp, 1, false, mvpMatrix, 0)
         GLES30.glUniformMatrix4fv(uModel, 1, false, modelMatrix, 0)
 
-        bindVertexAttribs(innerVbo)
+        bindVertexAttribs(innerVbos[innerVboIdx])
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, innerIbo)
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, innerIndexCount, GLES30.GL_UNSIGNED_SHORT, 0)
 
-        bindVertexAttribs(outerVbo)
+        bindVertexAttribs(outerVbos[outerVboIdx])
         GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, outerIbo)
         GLES30.glDrawElements(GLES30.GL_TRIANGLES, outerIndexCount, GLES30.GL_UNSIGNED_SHORT, 0)
 
-        // 2b. Eroded Mesas, Crags, Stone Arches, and Imperial Windtrap Towers (visible out to 300m!)
-        for (lm in WorldGen.landmarks) {
-            if (hypot(lm.x - playerX, lm.z - playerZ) > 300f) continue
-            val ly = WorldGen.getHeight(lm.x, lm.z) - 1.4f
+        // 1b. Landmarks (frustum-culled + precomputed static Y)
+        for (i in WorldGen.landmarks.indices) {
+            val lm = WorldGen.landmarks[i]
+            if (!inViewCone(lm.x, lm.z, 78400f, lm.radius + 14f)) continue
             Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, lm.x, ly, lm.z)
+            Matrix.translateM(modelMatrix, 0, lm.x, lm.y - 1.4f, lm.z)
             Matrix.rotateM(modelMatrix, 0, lm.rotY, 0f, 1f, 0f)
             when (lm.type) {
                 WorldGen.LandmarkType.MESA -> {
@@ -915,59 +954,61 @@ class DuneRenderer(
             }
         }
 
-        // 2c. World Nodes
-        for (n in nodes) {
+        // 1c. World Nodes (frustum-culled + precomputed static Y)
+        for (i in nodes.indices) {
+            val n = nodes[i]
             if (!n.active) continue
-            val dist = hypot(n.x - playerX, n.z - playerZ)
-            if (dist > 250f) continue
-            val ny = WorldGen.getHeight(n.x, n.z)
+            val maxD = when (n.type) {
+                WorldGen.NodeType.SPICE, WorldGen.NodeType.SHELTER -> 57600f
+                WorldGen.NodeType.SALVAGE -> 25600f
+                WorldGen.NodeType.DEW -> 14400f
+            }
+            if (!inViewCone(n.x, n.z, maxD, 8f)) continue
+
             when (n.type) {
                 WorldGen.NodeType.SPICE -> {
                     Matrix.setIdentityM(modelMatrix, 0)
-                    Matrix.translateM(modelMatrix, 0, n.x, ny - 0.1f, n.z)
+                    Matrix.translateM(modelMatrix, 0, n.x, n.y - 0.1f, n.z)
                     drawMesh(spiceCraterMesh)
 
                     Matrix.setIdentityM(modelMatrix, 0)
-                    Matrix.translateM(modelMatrix, 0, n.x, ny + 0.1f, n.z)
+                    Matrix.translateM(modelMatrix, 0, n.x, n.y + 0.1f, n.z)
                     Matrix.rotateM(modelMatrix, 0, n.x * 5f, 0f, 1f, 0f)
                     drawMesh(spiceClusterMesh)
 
-                    // Rising glowing spice vapor halo visible from far away
                     val ringLift = ((elapsed * 1.4f + n.x * 0.1f) % 4.5f)
                     val ringScale = 0.7f + ringLift * 0.22f
                     Matrix.setIdentityM(modelMatrix, 0)
-                    Matrix.translateM(modelMatrix, 0, n.x, ny + 1.0f + ringLift, n.z)
+                    Matrix.translateM(modelMatrix, 0, n.x, n.y + 1.0f + ringLift, n.z)
                     Matrix.rotateM(modelMatrix, 0, elapsed * 40f, 0f, 1f, 0f)
                     Matrix.scaleM(modelMatrix, 0, ringScale, 1f, ringScale)
                     drawMesh(spiceRingMesh)
                 }
                 WorldGen.NodeType.DEW -> {
-                    if (dist > 140f) continue
                     Matrix.setIdentityM(modelMatrix, 0)
-                    Matrix.translateM(modelMatrix, 0, n.x, ny, n.z)
+                    Matrix.translateM(modelMatrix, 0, n.x, n.y, n.z)
                     drawMesh(dewPlantMesh)
                     drawMesh(dewPodsMesh)
                 }
                 WorldGen.NodeType.SALVAGE -> {
-                    if (dist > 180f) continue
                     Matrix.setIdentityM(modelMatrix, 0)
-                    Matrix.translateM(modelMatrix, 0, n.x, ny - 0.1f, n.z)
+                    Matrix.translateM(modelMatrix, 0, n.x, n.y - 0.1f, n.z)
                     Matrix.rotateM(modelMatrix, 0, n.x * 11f, 0f, 1f, 0f)
                     Matrix.rotateM(modelMatrix, 0, 10f, 0f, 0f, 1f)
                     drawMesh(salvageWreckMesh)
                 }
                 WorldGen.NodeType.SHELTER -> {
                     Matrix.setIdentityM(modelMatrix, 0)
-                    Matrix.translateM(modelMatrix, 0, n.x, ny - 0.15f, n.z)
+                    Matrix.translateM(modelMatrix, 0, n.x, n.y - 0.15f, n.z)
                     drawMesh(stilltentMesh)
                 }
             }
         }
 
-        // 2d. Articulated Stillsuit Survivor
+        // 1d. Articulated Stillsuit Survivor
         renderCharacter()
 
-        // 2e. Shai-Hulud Sandworm
+        // 1e. Shai-Hulud Sandworm
         if (wormActive) {
             val wormYaw = atan2(-wormDirX, -wormDirZ) * (180f / PI.toFloat())
             for (seg in 0 until 18) {
@@ -989,20 +1030,76 @@ class DuneRenderer(
             }
         }
 
-        // 2f. Blowing desert dust
+        // 1f. Batched Desert Dust (1 single draw call instead of 48!)
+        renderBatchedDust(rightX, rightZ)
+
+        // 2. Arrakis Sky Dome LAST with GL_LEQUAL at z=1.0 (Early-Z rejects all occluded pixels!)
+        var fx = lookX - camX; var fy = lookY - camY; var fz = lookZ - camZ
+        val fLen = sqrt(fx * fx + fy * fy + fz * fz).coerceAtLeast(1e-5f)
+        fx /= fLen; fy /= fLen; fz /= fLen
+        var rx = -fz; var ry = 0f; var rz = fx
+        val rLen = sqrt(rx * rx + rz * rz).coerceAtLeast(1e-5f)
+        rx /= rLen; rz /= rLen
+        val ux = ry * fz - rz * fy
+        val uy = rz * fx - rx * fz
+        val uz = rx * fy - ry * fx
+
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
+        GLES30.glDepthMask(false)
+        GLES30.glUseProgram(skyProg)
+        GLES30.glUniform3f(uSkyFwd, fx, fy, fz)
+        GLES30.glUniform3f(uSkyRight, rx, ry, rz)
+        GLES30.glUniform3f(uSkyUp, ux, uy, uz)
+        GLES30.glUniform1f(uSkyAspect, aspect)
+        GLES30.glUniform1f(uSkyTanHalfFov, tanHalfFov)
+        GLES30.glUniform3f(uSkySunDir, sunX, sunY, sunZ)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, skyVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 8, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 6)
+        GLES30.glDepthMask(true)
+        GLES30.glDepthFunc(GLES30.GL_LESS)
+    }
+
+    private fun renderBatchedDust(rightX: Float, rightZ: Float) {
+        var idx = 0
+        val sz = 0.08f
         for (i in 0 until dustCount) {
-            val base = i * 3
-            Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, dustPos[base], dustPos[base + 1], dustPos[base + 2])
-            drawMesh(dustMoteMesh)
+            val px = dustPos[i * 3]
+            val py = dustPos[i * 3 + 1]
+            val pz = dustPos[i * 3 + 2]
+            // Camera-facing sand speck triangle
+            dustFloats[idx++] = px - rightX * sz; dustFloats[idx++] = py - sz * 0.5f; dustFloats[idx++] = pz - rightZ * sz
+            dustFloats[idx++] = 0f; dustFloats[idx++] = 1f; dustFloats[idx++] = 0f
+            dustFloats[idx++] = 0.94f; dustFloats[idx++] = 0.76f; dustFloats[idx++] = 0.50f; dustFloats[idx++] = 3f
+
+            dustFloats[idx++] = px + rightX * sz; dustFloats[idx++] = py - sz * 0.5f; dustFloats[idx++] = pz + rightZ * sz
+            dustFloats[idx++] = 0f; dustFloats[idx++] = 1f; dustFloats[idx++] = 0f
+            dustFloats[idx++] = 0.94f; dustFloats[idx++] = 0.76f; dustFloats[idx++] = 0.50f; dustFloats[idx++] = 3f
+
+            dustFloats[idx++] = px; dustFloats[idx++] = py + sz * 0.7f; dustFloats[idx++] = pz
+            dustFloats[idx++] = 0f; dustFloats[idx++] = 1f; dustFloats[idx++] = 0f
+            dustFloats[idx++] = 0.94f; dustFloats[idx++] = 0.76f; dustFloats[idx++] = 0.50f; dustFloats[idx++] = 3f
         }
+
+        dustVBuf.position(0)
+        dustVBuf.put(dustFloats)
+        dustVBuf.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, dustVbo)
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, dustFloats.size * 4, dustVBuf)
+
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(uMvp, 1, false, mvpMatrix, 0)
+        GLES30.glUniformMatrix4fv(uModel, 1, false, modelMatrix, 0)
+        bindVertexAttribs(dustVbo)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, dustCount * 3)
     }
 
     private fun renderCharacter() {
         val groundY = WorldGen.getHeight(playerX, playerZ)
         val heightAbove = (playerY - groundY).coerceAtLeast(0f)
 
-        // Contact ground shadow
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, playerX, groundY + 0.08f, playerZ)
         val shScale = (1f - heightAbove * 0.06f).coerceIn(0.32f, 1f)
@@ -1014,32 +1111,27 @@ class DuneRenderer(
         val strideCos = cos(walkCycle)
         val lean = if (!grounded && inGlideHeld) 22f else moveSpeedNorm * 11f
 
-        // Base character root matrix
         fun setRoot() {
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, playerX, playerY + bob, playerZ)
             Matrix.rotateM(modelMatrix, 0, charYawDeg, 0f, 1f, 0f)
         }
 
-        // Torso (from hips y=0.92 up to shoulders y=1.58)
         setRoot()
         Matrix.translateM(modelMatrix, 0, 0f, 0.90f, 0f)
         Matrix.rotateM(modelMatrix, 0, -lean, 1f, 0f, 0f)
         System.arraycopy(modelMatrix, 0, savedMatrix, 0, 16)
         drawMesh(torsoMesh)
 
-        // Head & Desert Hood attached to torso top
         System.arraycopy(savedMatrix, 0, modelMatrix, 0, 16)
         Matrix.translateM(modelMatrix, 0, 0f, 0.67f, 0f)
         Matrix.rotateM(modelMatrix, 0, lean * 0.6f, 1f, 0f, 0f)
         drawMesh(headHoodMesh)
 
-        // Stillsuit Reclaimer Backpack
         System.arraycopy(savedMatrix, 0, modelMatrix, 0, 16)
         Matrix.translateM(modelMatrix, 0, 0f, 0.36f, 0.22f)
         drawMesh(backpackMesh)
 
-        // 2-Segment Flowing Desert Cloak (chained at mid-back for wave ripple!)
         val cape1 = 15f + moveSpeedNorm * 28f + (if (!grounded) 18f else 0f) + sin(elapsed * 6.5f) * 6f
         val cape2 = 8f + moveSpeedNorm * 16f + sin(elapsed * 6.5f - 1.2f) * 10f
         System.arraycopy(savedMatrix, 0, modelMatrix, 0, 16)
@@ -1050,7 +1142,6 @@ class DuneRenderer(
         Matrix.rotateM(modelMatrix, 0, cape2, 1f, 0f, 0f)
         drawMesh(capeLowerMesh)
 
-        // Left & Right Articulated Arms (Shoulder Pad -> Upper Arm -> Elbow -> Forearm)
         for (side in floatArrayOf(-1f, 1f)) {
             val armSwing = if (grounded) stride * side * 34f * moveSpeedNorm else -25f
             val elbowBend = if (grounded) (18f + max(0f, -stride * side) * 28f * moveSpeedNorm) else 32f
@@ -1068,7 +1159,6 @@ class DuneRenderer(
             drawMesh(forearmMesh)
         }
 
-        // Left & Right Articulated Legs (Hip -> Thigh -> Knee -> Shin & Boot)
         for (side in floatArrayOf(-1f, 1f)) {
             val phase = if (side < 0f) stride else -stride
             val phaseCos = if (side < 0f) strideCos else -strideCos
@@ -1089,7 +1179,6 @@ class DuneRenderer(
             drawMesh(shinBootMesh)
         }
 
-        // Holtzman Suspensor Belt Flare
         if (!grounded && inGlideHeld && suspensor > 1f) {
             System.arraycopy(savedMatrix, 0, modelMatrix, 0, 16)
             Matrix.translateM(modelMatrix, 0, 0f, 0.16f, 0.22f)
@@ -1151,12 +1240,12 @@ layout(location = 0) in vec2 aPos;
 out vec2 vNdc;
 void main() {
     vNdc = aPos;
-    gl_Position = vec4(aPos, 0.999, 1.0);
+    gl_Position = vec4(aPos, 1.0, 1.0);
 }
 """
 
         private const val SKY_FS = """#version 300 es
-precision highp float;
+precision mediump float;
 in vec2 vNdc;
 uniform vec3 uFwd;
 uniform vec3 uRight;
@@ -1180,13 +1269,12 @@ void main() {
     vec3 L = normalize(uSunDir);
     float sunDot = max(dot(dir, L), 0.0);
     float sunDisc = smoothstep(0.9965, 0.9985, sunDot);
-    float sunHalo = pow(sunDot, 14.0) * 0.48 + pow(sunDot, 120.0) * 0.80;
+    float sunHalo = pow(sunDot, 14.0) * 0.48 + pow(sunDot, 96.0) * 0.78;
     sky += vec3(1.0, 0.84, 0.52) * sunHalo + vec3(1.0, 0.96, 0.82) * sunDisc;
 
     float dustBand = exp(-abs(dir.y) * 8.5) * 0.26;
     sky = mix(sky, vec3(0.93, 0.66, 0.40), dustBand);
 
-    // Subtle filmic curve matching world pass
     sky = (sky * (2.2 * sky + 0.04)) / (sky * (2.15 * sky + 0.56) + 0.12);
     fragColor = vec4(sky, 1.0);
 }
@@ -1201,10 +1289,10 @@ layout(location = 3) in float aMat;
 uniform mat4 uMVP;
 uniform mat4 uModel;
 
-out vec3 vWorldPos;
-out vec3 vNormal;
-out vec3 vColor;
-out float vMat;
+out highp vec3 vWorldPos;
+out mediump vec3 vNormal;
+out mediump vec3 vColor;
+out mediump float vMat;
 
 void main() {
     vec4 wp = uModel * vec4(aPos, 1.0);
@@ -1217,78 +1305,66 @@ void main() {
 """
 
         private const val WORLD_FS = """#version 300 es
-precision highp float;
+precision mediump float;
 
-in vec3 vWorldPos;
-in vec3 vNormal;
-in vec3 vColor;
-in float vMat;
+in highp vec3 vWorldPos;
+in mediump vec3 vNormal;
+in mediump vec3 vColor;
+in mediump float vMat;
 
-uniform vec3 uSunDir;
-uniform vec3 uCamPos;
+uniform mediump vec3 uSunDir;
+uniform highp vec3 uCamPos;
 
 out vec4 fragColor;
 
 void main() {
     vec3 N = normalize(vNormal);
     vec3 L = normalize(uSunDir);
-    vec3 V = normalize(uCamPos - vWorldPos);
+    highp vec3 toCam = uCamPos - vWorldPos;
+    float dist = length(toCam);
+    vec3 V = vec3(toCam / max(dist, 0.001));
     vec3 baseCol = vColor;
-    float dist = length(uCamPos - vWorldPos);
-
-    // Fog color matched to filmic Arrakis horizon
     vec3 fogColor = vec3(0.84, 0.58, 0.36);
 
     if (vMat > 2.5) {
-        float fogE = clamp((dist - 90.0) / 210.0, 0.0, 0.65);
-        vec3 colE = mix(baseCol * 1.25, fogColor, fogE);
-        fragColor = vec4(colE, 1.0);
+        float fogE = clamp((dist - 90.0) / 200.0, 0.0, 0.65);
+        fragColor = vec4(mix(baseCol * 1.25, fogColor, fogE), 1.0);
         return;
     }
 
     float specStrength = 0.14;
-    float specPower = 24.0;
+    float specPower = 20.0;
 
-    if (vMat < 0.99) {
-        // Lightweight wind-carved sand ripples (faded out past 90m to avoid aliasing)
-        float sandMask = (1.0 - clamp(vMat, 0.0, 1.0)) * clamp(1.0 - dist / 95.0, 0.0, 1.0);
-        float phase = vWorldPos.x * 2.4 + vWorldPos.z * 1.45 + sin(vWorldPos.z * 0.25) * 2.0;
+    if (vMat < 0.99 && dist < 85.0) {
+        float sandMask = (1.0 - clamp(vMat, 0.0, 1.0)) * (1.0 - dist / 85.0);
+        highp float phase = vWorldPos.x * 2.4 + vWorldPos.z * 1.45;
         float r1 = sin(phase);
-        N = normalize(N + vec3(r1 * 0.08, 0.0, cos(phase * 0.5) * 0.04) * sandMask);
-        baseCol *= (1.0 + r1 * 0.03 * sandMask);
-        specStrength = mix(0.08, 0.30, sandMask);
-        specPower = 36.0;
-    }
-
-    if (vMat > 0.15 && vMat < 1.5) {
-        // Sedimentary rock bands on mesas, cliffs, and outcrops
+        N = normalize(N + vec3(r1 * 0.075, 0.0, 0.0) * sandMask);
+        baseCol *= (1.0 + r1 * 0.028 * sandMask);
+        specStrength = mix(0.08, 0.28, sandMask);
+        specPower = 32.0;
+    } else if (vMat > 0.15 && vMat < 1.5) {
         float rockMask = clamp(vMat, 0.0, 1.0);
-        float strata = sin(vWorldPos.y * 2.8 + sin(vWorldPos.x * 0.18 + vWorldPos.z * 0.18) * 1.5);
-        baseCol *= mix(1.0, 0.90 + strata * 0.12, rockMask);
+        float strata = sin(float(vWorldPos.y) * 2.8);
+        baseCol *= mix(1.0, 0.90 + strata * 0.11, rockMask);
     }
 
     float ndl = max(dot(N, L), 0.0);
-    // Warm-cool contrast on leeward vs sunward dune slopes (gives strong depth without shadow maps!)
     float skyFill = max(N.y * 0.5 + 0.5, 0.0);
     float sandBounce = max(-N.y * 0.5 + 0.5, 0.0);
 
     vec3 H = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * ndl;
-    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * (vMat > 1.5 ? 0.30 : 0.08);
 
     vec3 ambient = vec3(0.24, 0.23, 0.34) * skyFill + vec3(0.44, 0.24, 0.12) * sandBounce;
     vec3 direct = vec3(1.22, 0.98, 0.72) * ndl;
-    vec3 lit = baseCol * (ambient * 0.58 + direct * 0.95) + vec3(1.0, 0.86, 0.60) * (spec + rim);
+    vec3 lit = baseCol * (ambient * 0.58 + direct * 0.95) + vec3(1.0, 0.86, 0.60) * spec;
 
-    // ACES-lite filmic tone mapping (zero extra render passes!)
     lit = (lit * (2.2 * lit + 0.04)) / (lit * (2.15 * lit + 0.56) + 0.12);
 
-    // Smooth atmospheric perspective out to 285m
-    float fog = clamp((dist - 70.0) / 215.0, 0.0, 1.0);
+    float fog = clamp((dist - 70.0) / 205.0, 0.0, 1.0);
     fog = fog * fog;
-    vec3 finalCol = mix(lit, fogColor, fog);
-
-    fragColor = vec4(finalCol, 1.0);
+    fragColor = vec4(mix(lit, fogColor, fog), 1.0);
 }
 """
     }

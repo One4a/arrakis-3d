@@ -22,9 +22,16 @@ class MainActivity : Activity() {
 
         val root = FrameLayout(this)
 
+        val dm = resources.displayMetrics
+        val longSide = maxOf(dm.widthPixels, dm.heightPixels)
+        val shortSide = minOf(dm.widthPixels, dm.heightPixels)
+        val renderW = (longSide * 0.78f).toInt().coerceAtLeast(960)
+        val renderH = (shortSide * 0.78f).toInt().coerceAtLeast(540)
+
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
             setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+            holder.setFixedSize(renderW, renderH)
         }
 
         renderer = DuneRenderer(

@@ -43,13 +43,21 @@ class HudOverlayView(
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.MONOSPACE
-        setShadowLayer(5f, 1.5f, 1.5f, Color.argb(215, 0, 0, 0))
+        color = Color.argb(190, 0, 0, 0)
     }
     private val wavePath = Path()
     private val rectF = RectF()
     private var uiTime = 0f
+
+    private fun drawTextCrisp(canvas: Canvas, text: String, x: Float, y: Float) {
+        shadowPaint.textSize = textPaint.textSize
+        shadowPaint.textAlign = textPaint.textAlign
+        canvas.drawText(text, x + 2f, y + 2f, shadowPaint)
+        canvas.drawText(text, x, y, textPaint)
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -107,6 +115,7 @@ class HudOverlayView(
                         lookLastX = x; lookLastY = y
                     }
                 }
+                invalidate()
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -144,6 +153,7 @@ class HudOverlayView(
                     glidePointerId = -1
                     renderer.triggerJumpOrGlide(false)
                 }
+                invalidate()
             }
         }
         return true
@@ -168,7 +178,7 @@ class HudOverlayView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        uiTime += 0.05f
+        uiTime += 0.10f
         val state = renderer.hudState
         val w = width.toFloat()
         val h = height.toFloat()
@@ -176,7 +186,7 @@ class HudOverlayView(
 
         if (!state.started) {
             drawTitleOverlay(canvas, w, h, u)
-            postInvalidateOnAnimation()
+            postInvalidateDelayed(50L)
             return
         }
 
@@ -190,12 +200,12 @@ class HudOverlayView(
             textPaint.color = Color.rgb(255, 232, 175)
             textPaint.textSize = u * 0.034f
             textPaint.textAlign = Paint.Align.CENTER
-            canvas.drawText(state.toastText, w * 0.5f, h * 0.78f, textPaint)
+            drawTextCrisp(canvas, state.toastText, w * 0.5f, h * 0.78f)
         } else if (state.nearbyPrompt.isNotEmpty()) {
             textPaint.color = Color.rgb(125, 240, 255)
             textPaint.textSize = u * 0.034f
             textPaint.textAlign = Paint.Align.CENTER
-            canvas.drawText(state.nearbyPrompt, w * 0.5f, h * 0.78f, textPaint)
+            drawTextCrisp(canvas, state.nearbyPrompt, w * 0.5f, h * 0.78f)
         }
 
         if (state.dead) {
@@ -204,18 +214,19 @@ class HudOverlayView(
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = Color.rgb(255, 195, 120)
             textPaint.textSize = u * 0.072f
-            canvas.drawText(state.deathReason, w * 0.5f, h * 0.38f, textPaint)
+            drawTextCrisp(canvas, state.deathReason, w * 0.5f, h * 0.38f)
 
             textPaint.color = Color.rgb(245, 228, 195)
             textPaint.textSize = u * 0.038f
-            canvas.drawText("SPICE HARVESTED: ${state.spice}    BEST: ${state.bestSpice}", w * 0.5f, h * 0.52f, textPaint)
+            drawTextCrisp(canvas, "SPICE HARVESTED: ${state.spice}    BEST: ${state.bestSpice}", w * 0.5f, h * 0.52f)
 
             textPaint.color = Color.rgb(125, 230, 255)
             textPaint.textSize = u * 0.042f
-            canvas.drawText("[ TAP ANYWHERE TO RESPAWN ON HAGGA BASIN ]", w * 0.5f, h * 0.66f, textPaint)
+            drawTextCrisp(canvas, "[ TAP ANYWHERE TO RESPAWN ON HAGGA BASIN ]", w * 0.5f, h * 0.66f)
         }
 
-        postInvalidateOnAnimation()
+        // 30Hz HUD refresh keeps Skia/HWUI light while OpenGL runs unlocked at 60 FPS
+        postInvalidateDelayed(33L)
     }
 
     private fun drawTitleOverlay(canvas: Canvas, w: Float, h: Float, u: Float) {
@@ -225,17 +236,17 @@ class HudOverlayView(
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.color = Color.rgb(255, 215, 145)
         textPaint.textSize = u * 0.095f
-        canvas.drawText("ARRAKIS : AWAKENING", w * 0.5f, h * 0.30f, textPaint)
+        drawTextCrisp(canvas, "ARRAKIS : AWAKENING", w * 0.5f, h * 0.30f)
 
         textPaint.color = Color.rgb(238, 218, 188)
         textPaint.textSize = u * 0.033f
-        canvas.drawText("1.7 KM OPEN DESERT  •  MESAS, ARCHES & WINDTRAP RUINS", w * 0.5f, h * 0.44f, textPaint)
-        canvas.drawText("LEFT THUMB: MOVE  |  RIGHT DRAG: CAMERA  |  HOLD GLIDE: SUSPENSOR BELT", w * 0.5f, h * 0.53f, textPaint)
-        canvas.drawText("CROSS OPEN SAND FOR SPICE BLOWS  •  SCAVENGE WRECKS TO BUILD STILLTENTS", w * 0.5f, h * 0.61f, textPaint)
+        drawTextCrisp(canvas, "1.7 KM OPEN DESERT  •  MESAS, ARCHES & WINDTRAP RUINS", w * 0.5f, h * 0.44f)
+        drawTextCrisp(canvas, "LEFT THUMB: MOVE  |  RIGHT DRAG: CAMERA  |  HOLD GLIDE: SUSPENSOR BELT", w * 0.5f, h * 0.53f)
+        drawTextCrisp(canvas, "CROSS OPEN SAND FOR SPICE BLOWS  •  SCAVENGE WRECKS TO BUILD STILLTENTS", w * 0.5f, h * 0.61f)
 
         textPaint.color = Color.rgb(120, 235, 255)
         textPaint.textSize = u * 0.048f
-        canvas.drawText("[ TAP TO ENTER ARRAKIS ]", w * 0.5f, h * 0.78f, textPaint)
+        drawTextCrisp(canvas, "[ TAP TO ENTER ARRAKIS ]", w * 0.5f, h * 0.78f)
     }
 
     private fun drawVitalsPanel(canvas: Canvas, u: Float, state: DuneRenderer.HudState) {
@@ -247,33 +258,29 @@ class HudOverlayView(
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.textSize = u * 0.024f
 
-        // Water
         textPaint.color = Color.rgb(135, 228, 255)
-        canvas.drawText("WATER ${state.water.toInt()}%", x0, y, textPaint)
+        drawTextCrisp(canvas, "WATER ${state.water.toInt()}%", x0, y)
         y += u * 0.008f
         drawBar(canvas, x0, y, barW, barH, state.water / 100f, if (state.water < 25f) Color.rgb(255, 85, 70) else Color.rgb(55, 195, 245))
         y += barH + u * 0.032f
 
-        // Heat / Shade
         textPaint.color = if (state.inShade) Color.rgb(145, 245, 175) else Color.rgb(255, 195, 105)
-        canvas.drawText(if (state.inShade) "SHADED" else "SUN HEAT ${state.heat.toInt()}%", x0, y, textPaint)
+        drawTextCrisp(canvas, if (state.inShade) "SHADED" else "SUN HEAT ${state.heat.toInt()}%", x0, y)
         y += u * 0.008f
         drawBar(canvas, x0, y, barW, barH, state.heat / 100f, Color.rgb(255, 145, 45))
         y += barH + u * 0.032f
 
-        // Suspensor Belt Energy
         textPaint.color = Color.rgb(155, 225, 255)
-        canvas.drawText("SUSPENSOR ${state.suspensor.toInt()}%", x0, y, textPaint)
+        drawTextCrisp(canvas, "SUSPENSOR ${state.suspensor.toInt()}%", x0, y)
         y += u * 0.008f
         drawBar(canvas, x0, y, barW, barH * 0.85f, state.suspensor / 100f, Color.rgb(110, 215, 255))
         y += barH + u * 0.038f
 
-        // Resources
         textPaint.textSize = u * 0.028f
         textPaint.color = Color.rgb(228, 145, 255)
-        canvas.drawText("SPICE ${state.spice}", x0, y, textPaint)
+        drawTextCrisp(canvas, "SPICE ${state.spice}", x0, y)
         textPaint.color = Color.rgb(255, 215, 130)
-        canvas.drawText("SALVAGE ${state.salvage}/3", x0 + u * 0.21f, y, textPaint)
+        drawTextCrisp(canvas, "SALVAGE ${state.salvage}/3", x0 + u * 0.21f, y)
     }
 
     private fun drawBar(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, frac: Float, color: Int) {
@@ -288,7 +295,6 @@ class HudOverlayView(
     private fun drawCompassAndWormSign(canvas: Canvas, w: Float, u: Float, state: DuneRenderer.HudState) {
         val cx = w * 0.5f
 
-        // 1. Sleek Top Compass Tape
         val compY = u * 0.044f
         val compHalfW = u * 0.34f
         strokePaint.strokeWidth = 2f
@@ -302,12 +308,11 @@ class HudOverlayView(
             val diff = wrapPi(ang - state.camYaw)
             if (abs(diff) < 1.15f) {
                 val px = cx + (diff / 1.15f) * compHalfW
-                textPaint.color = if (label == "N") Color.rgb(255, 200, 110) else Color.argb(200, 235, 215, 185)
-                canvas.drawText(label, px, compY, textPaint)
+                textPaint.color = if (label == "N") Color.rgb(255, 200, 110) else Color.argb(210, 235, 215, 185)
+                drawTextCrisp(canvas, label, px, compY)
             }
         }
 
-        // Compass pip for nearest active Spice Blow
         var bestSpiceDist = Float.MAX_VALUE
         var bestSpiceAng = 0f
         for (n in renderer.nodesSnapshot) {
@@ -329,7 +334,6 @@ class HudOverlayView(
             }
         }
 
-        // 2. Seismic Worm-Sign Box
         val topY = u * 0.070f
         val boxW = u * 0.52f
         val boxH = u * 0.062f
@@ -350,7 +354,7 @@ class HudOverlayView(
         val midY = topY + boxH * 0.52f
         val amp = if (state.onRock && !state.wormActive) 1.8f else (3.5f + state.wormThreat * boxH * 0.42f)
         wavePath.reset()
-        val steps = 34
+        val steps = 28
         for (i in 0..steps) {
             val t = i.toFloat() / steps
             val px = (cx - boxW * 0.44f) + t * (boxW * 0.88f)
@@ -368,7 +372,6 @@ class HudOverlayView(
         }
         canvas.drawPath(wavePath, strokePaint)
 
-        // Region + zone status line
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = u * 0.023f
         val status = when {
@@ -378,7 +381,7 @@ class HudOverlayView(
             else -> "${state.regionName} • OPEN SAND"
         }
         textPaint.color = strokePaint.color
-        canvas.drawText(status, cx, topY + boxH + u * 0.028f, textPaint)
+        drawTextCrisp(canvas, status, cx, topY + boxH + u * 0.028f)
     }
 
     private fun wrapPi(a: Float): Float {
@@ -413,7 +416,6 @@ class HudOverlayView(
             return (cx + (rx / range) * r) to (cy + (rz / range) * r)
         }
 
-        // Rock safe islands
         fillPaint.color = Color.argb(135, 172, 145, 112)
         for (isl in WorldGen.islands) {
             val pt = toRadar(isl.x, isl.z) ?: continue
@@ -421,7 +423,6 @@ class HudOverlayView(
             canvas.drawCircle(pt.first, pt.second, rr.coerceAtLeast(3.2f), fillPaint)
         }
 
-        // Nodes
         for (n in renderer.nodesSnapshot) {
             if (!n.active) continue
             val pt = toRadar(n.x, n.z) ?: continue
@@ -435,7 +436,6 @@ class HudOverlayView(
             canvas.drawCircle(pt.first, pt.second, dotR, fillPaint)
         }
 
-        // Worm dot
         if (state.wormActive) {
             val pt = toRadar(state.wormX, state.wormZ)
             if (pt != null) {
@@ -444,15 +444,13 @@ class HudOverlayView(
             }
         }
 
-        // Player dot
         fillPaint.color = Color.WHITE
         canvas.drawCircle(cx, cy, 4f, fillPaint)
 
-        // Coordinates beneath radar
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = u * 0.020f
-        textPaint.color = Color.argb(190, 235, 205, 165)
-        canvas.drawText("${state.playerX.toInt()}E  ${(-state.playerZ).toInt()}N", cx, cy + r + u * 0.026f, textPaint)
+        textPaint.color = Color.argb(210, 235, 205, 165)
+        drawTextCrisp(canvas, "${state.playerX.toInt()}E  ${(-state.playerZ).toInt()}N  •  ${state.fps} FPS", cx, cy + r + u * 0.026f)
     }
 
     private fun drawJoystick(canvas: Canvas, u: Float) {
@@ -497,6 +495,6 @@ class HudOverlayView(
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = u * 0.027f
         textPaint.color = Color.WHITE
-        canvas.drawText(label, btn.cx, btn.cy + u * 0.01f, textPaint)
+        drawTextCrisp(canvas, label, btn.cx, btn.cy + u * 0.01f)
     }
 }

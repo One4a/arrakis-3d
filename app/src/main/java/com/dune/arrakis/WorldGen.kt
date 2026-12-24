@@ -17,6 +17,8 @@ object WorldGen {
         val x: Float,
         val z: Float,
         val radius: Float,
+        val maxR: Float,
+        val maxRSq: Float,
         val height: Float,
         val seed: Float,
         val isMesa: Boolean
@@ -26,6 +28,7 @@ object WorldGen {
     data class Landmark(
         val type: LandmarkType,
         val x: Float,
+        val y: Float,
         val z: Float,
         val radius: Float,
         val height: Float,
@@ -37,23 +40,25 @@ object WorldGen {
         val type: NodeType,
         val x: Float,
         val z: Float,
+        val y: Float = getHeight(x, z),
         var active: Boolean = true,
         var respawnTimer: Float = 0f
     )
 
+    private fun makeIsland(x: Float, z: Float, r: Float, h: Float, seed: Float, mesa: Boolean): RockIsland {
+        val mr = r * 1.42f
+        return RockIsland(x, z, r, mr, mr * mr, h, seed, mesa)
+    }
+
     val islands: List<RockIsland> = buildList {
         val rng = Random(1965)
-        // 0: Spawn basin plateau
-        add(RockIsland(0f, 0f, 26f, 3.2f, 1.1f, false))
+        add(makeIsland(0f, 0f, 26f, 3.2f, 1.1f, false))
+        add(makeIsland(-88f, -72f, 34f, 6.2f, 2.4f, true))
+        add(makeIsland(96f, -68f, 30f, 5.4f, 3.7f, false))
+        add(makeIsland(12f, -155f, 40f, 8.0f, 4.9f, true))
+        add(makeIsland(-105f, 78f, 32f, 5.8f, 6.1f, false))
+        add(makeIsland(112f, 86f, 36f, 6.8f, 7.3f, true))
 
-        // Nearby starter islands so the horizon immediately has dramatic silhouettes
-        add(RockIsland(-88f, -72f, 34f, 6.2f, 2.4f, true))
-        add(RockIsland(96f, -68f, 30f, 5.4f, 3.7f, false))
-        add(RockIsland(12f, -155f, 40f, 8.0f, 4.9f, true))
-        add(RockIsland(-105f, 78f, 32f, 5.8f, 6.1f, false))
-        add(RockIsland(112f, 86f, 36f, 6.8f, 7.3f, true))
-
-        // Scatter 30 more huge outcrops across the 1.7km x 1.7km desert
         var attempts = 0
         while (size < 36 && attempts < 1800) {
             attempts++
@@ -68,8 +73,7 @@ object WorldGen {
             }
             if (ok) {
                 val h = 4.5f + rng.nextFloat() * 9.5f
-                val mesa = rng.nextFloat() < 0.48f
-                add(RockIsland(ix, iz, rad, h, rng.nextFloat() * 40f, mesa))
+                add(makeIsland(ix, iz, rad, h, rng.nextFloat() * 40f, rng.nextFloat() < 0.48f))
             }
         }
     }
@@ -77,7 +81,6 @@ object WorldGen {
     val landmarks: List<Landmark> = buildList {
         val rng = Random(10191)
         islands.forEachIndexed { idx, isl ->
-            // Flat-topped eroded mesas
             val mesaCount = if (isl.isMesa) 2 else 1
             for (m in 0 until mesaCount) {
                 val ang = isl.seed * 1.7f + m * 2.8f + rng.nextFloat() * 0.5f
@@ -87,10 +90,9 @@ object WorldGen {
                 if (hypot(mx, mz - 4f) < 16f) continue
                 val mr = 5.5f + rng.nextFloat() * 6.5f
                 val mh = 9.0f + rng.nextFloat() * 13.5f
-                add(Landmark(LandmarkType.MESA, mx, mz, mr, mh, rng.nextFloat() * 360f))
+                add(Landmark(LandmarkType.MESA, mx, getHeight(mx, mz), mz, mr, mh, rng.nextFloat() * 360f))
             }
 
-            // Sculpted rock crags around island perimeter
             for (c in 0 until 3) {
                 val ang = isl.seed * 2.9f + c * (2f * PI.toFloat() / 3f) + 0.4f
                 val dist = isl.radius * (0.58f + (c % 2) * 0.16f)
@@ -99,25 +101,23 @@ object WorldGen {
                 if (hypot(cx, cz - 4f) < 14f) continue
                 val cr = 2.6f + rng.nextFloat() * 3.0f
                 val ch = 5.5f + rng.nextFloat() * 8.5f
-                add(Landmark(LandmarkType.CRAG, cx, cz, cr, ch, rng.nextFloat() * 360f))
+                add(Landmark(LandmarkType.CRAG, cx, getHeight(cx, cz), cz, cr, ch, rng.nextFloat() * 360f))
             }
 
-            // Natural sandstone arches you can pass underneath
             if (idx % 3 == 1) {
                 val ang = isl.seed * 4.1f
                 val ax = isl.x + cos(ang) * (isl.radius * 0.72f)
                 val az = isl.z + sin(ang) * (isl.radius * 0.72f)
-                add(Landmark(LandmarkType.ARCH, ax, az, 1.35f, 1.15f, ang * 57.3f))
+                add(Landmark(LandmarkType.ARCH, ax, getHeight(ax, az), az, 1.35f, 1.15f, ang * 57.3f))
             }
 
-            // Brutalist ruined Imperial Windtrap towers as long-range horizon landmarks
             if (idx == 0 || idx % 4 == 2) {
                 val ang = if (idx == 0) -0.95f else isl.seed * 1.3f
                 val dist = if (idx == 0) 15f else isl.radius * 0.35f
                 val wx = isl.x + cos(ang) * dist
                 val wz = isl.z + sin(ang) * dist
                 val wh = if (idx == 0) 14.5f else 16f + rng.nextFloat() * 8f
-                add(Landmark(LandmarkType.WINDTRAP, wx, wz, 3.6f, wh, rng.nextFloat() * 360f))
+                add(Landmark(LandmarkType.WINDTRAP, wx, getHeight(wx, wz), wz, 3.6f, wh, rng.nextFloat() * 360f))
             }
         }
     }
@@ -127,25 +127,21 @@ object WorldGen {
         val rng = Random(2026)
 
         for (isl in islands) {
-            // Dew agave clusters along shaded rocky margins
             for (i in 0 until 2) {
                 val a = isl.seed * 3.1f + i * 2.7f + 0.5f
                 val d = isl.radius * 0.72f
                 list.add(WorldNode(NodeType.DEW, isl.x + cos(a) * d, isl.z + sin(a) * d))
             }
-            // Crashed Ornithopter salvage near outer rock edges
             val sa = isl.seed * 1.8f + 1.4f
             val sd = isl.radius * 0.96f
             list.add(WorldNode(NodeType.SALVAGE, isl.x + cos(sa) * sd, isl.z + sin(sa) * sd))
         }
 
-        // 44 Deep-Sand Spice Blows scattered across the open erg
         var spiceAdded = 0
         var tries = 0
         while (spiceAdded < 44 && tries < 1500) {
             tries++
             val sx = if (spiceAdded < 4) {
-                // Guarantee a few spice blows within first 120m so players see them right away
                 val a = spiceAdded * 1.55f + 0.35f
                 cos(a) * (62f + spiceAdded * 16f)
             } else {
@@ -177,49 +173,27 @@ object WorldGen {
         }
     }
 
-    fun rockFactor(x: Float, z: Float): Float {
-        var best = 0f
-        for (isl in islands) {
-            val maxR = isl.radius * 1.42f
-            val dx = x - isl.x
-            if (abs(dx) > maxR) continue
-            val dz = z - isl.z
-            if (abs(dz) > maxR) continue
-            val dSq = dx * dx + dz * dz
-            if (dSq > maxR * maxR) continue
-
-            val dist = sqrt(dSq)
-            val ang = atan2(dz, dx)
-            val edge =
-                sin(ang * 3f + isl.seed) * 0.16f +
-                cos(ang * 5f - isl.seed * 1.7f) * 0.09f
-            val effR = isl.radius * (1f + edge)
-            val f = smoothstep(effR * 1.18f, effR * 0.72f, dist)
-            if (f > best) best = f
-        }
-        return best
-    }
-
     fun duneHeight(x: Float, z: Float): Float {
-        // Grand sweeping erg dunes rather than small choppy bumps
         val swell1 = sin(x * 0.021f + z * 0.014f) * 5.6f
         val swell2 = cos(x * 0.013f - z * 0.026f) * 4.1f
         val ridge = sin(x * 0.052f + z * 0.039f + sin(z * 0.017f) * 1.8f) * 1.55f
         return swell1 + swell2 + ridge
     }
 
-    fun getHeight(x: Float, z: Float): Float {
+    // Single-pass height + rockFactor sampler (eliminates 6x redundant loops during terrain updates)
+    fun sampleHeightAndRock(x: Float, z: Float, out: FloatArray) {
         val dune = duneHeight(x, z)
         var rockElev = dune
         var maxBlend = 0f
-        for (isl in islands) {
-            val maxR = isl.radius * 1.42f
+
+        for (i in islands.indices) {
+            val isl = islands[i]
             val dx = x - isl.x
-            if (abs(dx) > maxR) continue
+            if (abs(dx) > isl.maxR) continue
             val dz = z - isl.z
-            if (abs(dz) > maxR) continue
+            if (abs(dz) > isl.maxR) continue
             val dSq = dx * dx + dz * dz
-            if (dSq > maxR * maxR) continue
+            if (dSq > isl.maxRSq) continue
 
             val dist = sqrt(dSq)
             val ang = atan2(dz, dx)
@@ -227,7 +201,7 @@ object WorldGen {
                 sin(ang * 3f + isl.seed) * 0.16f +
                 cos(ang * 5f - isl.seed * 1.7f) * 0.09f
             val effR = isl.radius * (1f + edge)
-            val f = smoothstep(effR * 1.22f, effR * 0.68f, dist)
+            val f = smoothstep(effR * 1.20f, effR * 0.70f, dist)
             if (f > maxBlend) {
                 maxBlend = f
                 val strataBump = sin(x * 0.18f) * cos(z * 0.17f) * 0.75f
@@ -235,22 +209,37 @@ object WorldGen {
                 rockElev = dune * (1f - f) + plateau * f
             }
         }
-        return rockElev
+        out[0] = rockElev
+        out[1] = maxBlend
     }
 
-    fun getNormal(x: Float, z: Float, out: FloatArray) {
-        val eps = 1.0f
-        val hL = getHeight(x - eps, z)
-        val hR = getHeight(x + eps, z)
-        val hD = getHeight(x, z - eps)
-        val hU = getHeight(x, z + eps)
-        var nx = hL - hR
-        var ny = 2f * eps
-        var nz = hD - hU
-        val len = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
-        out[0] = nx / len
-        out[1] = ny / len
-        out[2] = nz / len
+    fun rockFactor(x: Float, z: Float): Float {
+        var best = 0f
+        for (i in islands.indices) {
+            val isl = islands[i]
+            val dx = x - isl.x
+            if (abs(dx) > isl.maxR) continue
+            val dz = z - isl.z
+            if (abs(dz) > isl.maxR) continue
+            val dSq = dx * dx + dz * dz
+            if (dSq > isl.maxRSq) continue
+
+            val dist = sqrt(dSq)
+            val ang = atan2(dz, dx)
+            val edge =
+                sin(ang * 3f + isl.seed) * 0.16f +
+                cos(ang * 5f - isl.seed * 1.7f) * 0.09f
+            val effR = isl.radius * (1f + edge)
+            val f = smoothstep(effR * 1.20f, effR * 0.70f, dist)
+            if (f > best) best = f
+        }
+        return best
+    }
+
+    fun getHeight(x: Float, z: Float): Float {
+        val tmp = FloatArray(2)
+        sampleHeightAndRock(x, z, tmp)
+        return tmp[0]
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
