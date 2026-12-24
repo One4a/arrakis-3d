@@ -35,14 +35,30 @@ object WorldGen {
         val rotY: Float
     )
 
-    enum class NodeType { SPICE, DEW, SALVAGE, SHELTER }
+    enum class NodeType { SPICE, DEW, SALVAGE, SHELTER, THUMPER }
     data class WorldNode(
         val type: NodeType,
         val x: Float,
         val z: Float,
         val y: Float = getHeight(x, z),
         var active: Boolean = true,
-        var respawnTimer: Float = 0f
+        var respawnTimer: Float = 0f,
+        var lifetime: Float = 0f
+    )
+
+    data class Raider(
+        var x: Float,
+        var z: Float,
+        var y: Float,
+        val homeX: Float,
+        val homeZ: Float,
+        var yawDeg: Float = 0f,
+        var hp: Float = 100f,
+        var alive: Boolean = true,
+        var respawnTimer: Float = 0f,
+        var fireCooldown: Float = 1.5f,
+        var walkPhase: Float = 0f,
+        var hitFlash: Float = 0f
     )
 
     private fun makeIsland(x: Float, z: Float, r: Float, h: Float, seed: Float, mesa: Boolean): RockIsland {
@@ -126,6 +142,17 @@ object WorldGen {
         val list = ArrayList<WorldNode>()
         val rng = Random(2026)
 
+        // Guaranteed starter salvage wrecks near Hagga South Basin so player can build an Ornithopter quickly
+        val starterWrecks = arrayOf(
+            19f to -14f,
+            -22f to -18f,
+            -62f to -54f,
+            68f to -48f
+        )
+        for ((sx, sz) in starterWrecks) {
+            list.add(WorldNode(NodeType.SALVAGE, sx, sz))
+        }
+
         for (isl in islands) {
             for (i in 0 until 2) {
                 val a = isl.seed * 3.1f + i * 2.7f + 0.5f
@@ -139,7 +166,7 @@ object WorldGen {
 
         var spiceAdded = 0
         var tries = 0
-        while (spiceAdded < 44 && tries < 1500) {
+        while (spiceAdded < 46 && tries < 1600) {
             tries++
             val sx = if (spiceAdded < 4) {
                 val a = spiceAdded * 1.55f + 0.35f
@@ -156,6 +183,20 @@ object WorldGen {
             if (rockFactor(sx, sz) < 0.08f) {
                 list.add(WorldNode(NodeType.SPICE, sx, sz))
                 spiceAdded++
+            }
+        }
+        return list
+    }
+
+    fun createInitialRaiders(): MutableList<Raider> {
+        val list = ArrayList<Raider>()
+        islands.forEachIndexed { idx, isl ->
+            if (idx == 0) return@forEachIndexed // Keep starting island peaceful
+            if (idx % 2 == 1 && list.size < 16) {
+                val ang = isl.seed * 2.1f + 0.9f
+                val rx = isl.x + cos(ang) * (isl.radius * 0.85f)
+                val rz = isl.z + sin(ang) * (isl.radius * 0.85f)
+                list.add(Raider(rx, rz, getHeight(rx, rz), rx, rz))
             }
         }
         return list
@@ -180,7 +221,6 @@ object WorldGen {
         return swell1 + swell2 + ridge
     }
 
-    // Single-pass height + rockFactor sampler (eliminates 6x redundant loops during terrain updates)
     fun sampleHeightAndRock(x: Float, z: Float, out: FloatArray) {
         val dune = duneHeight(x, z)
         var rockElev = dune
