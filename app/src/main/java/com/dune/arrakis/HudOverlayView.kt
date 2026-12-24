@@ -10,6 +10,8 @@ import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
@@ -20,7 +22,6 @@ class HudOverlayView(
     private val renderer: DuneRenderer
 ) : View(context) {
 
-    // Multi-touch state
     private var joyPointerId = -1
     private var joyOriginX = 0f
     private var joyOriginY = 0f
@@ -34,7 +35,6 @@ class HudOverlayView(
     private var glidePointerId = -1
     private var sprintToggle = false
 
-    // Tactical button circles (computed in onSizeChanged)
     private data class TouchBtn(var cx: Float = 0f, var cy: Float = 0f, var r: Float = 60f)
     private val btnGlide = TouchBtn()
     private val btnSprint = TouchBtn()
@@ -45,7 +45,7 @@ class HudOverlayView(
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.MONOSPACE
-        setShadowLayer(5f, 1.5f, 1.5f, Color.argb(210, 0, 0, 0))
+        setShadowLayer(5f, 1.5f, 1.5f, Color.argb(215, 0, 0, 0))
     }
     private val wavePath = Path()
     private val rectF = RectF()
@@ -94,24 +94,17 @@ class HudOverlayView(
                         sprintToggle = !sprintToggle
                         syncMove()
                     }
-                    hit(btnHarvest, x, y) -> {
-                        renderer.requestHarvest()
-                    }
-                    hit(btnTent, x, y) -> {
-                        renderer.requestBuildShelter()
-                    }
+                    hit(btnHarvest, x, y) -> renderer.requestHarvest()
+                    hit(btnTent, x, y) -> renderer.requestBuildShelter()
                     x < width * 0.44f && joyPointerId == -1 -> {
                         joyPointerId = pid
-                        joyOriginX = x
-                        joyOriginY = y
-                        joyKnobX = x
-                        joyKnobY = y
+                        joyOriginX = x; joyOriginY = y
+                        joyKnobX = x; joyKnobY = y
                         syncMove()
                     }
                     lookPointerId == -1 -> {
                         lookPointerId = pid
-                        lookLastX = x
-                        lookLastY = y
+                        lookLastX = x; lookLastY = y
                     }
                 }
             }
@@ -133,8 +126,7 @@ class HudOverlayView(
                     } else if (id == lookPointerId) {
                         val dx = x - lookLastX
                         val dy = y - lookLastY
-                        lookLastX = x
-                        lookLastY = y
+                        lookLastX = x; lookLastY = y
                         renderer.addLookDelta(dx * 0.0052f, dy * 0.0036f)
                     }
                 }
@@ -188,37 +180,26 @@ class HudOverlayView(
             return
         }
 
-        // 1. Top-Left Survival Vitals (Water, Sun Heat, Spice, Salvage)
         drawVitalsPanel(canvas, u, state)
-
-        // 2. Top-Center Seismic Worm-Sign Oscilloscope & Zone Status
-        drawWormSignBar(canvas, w, u, state)
-
-        // 3. Top-Right Desert Radar
+        drawCompassAndWormSign(canvas, w, u, state)
         drawRadar(canvas, w, u, state)
-
-        // 4. Left Virtual Joystick
         drawJoystick(canvas, u)
-
-        // 5. Right Tactical Action Buttons
         drawActionButtons(canvas, u, state)
 
-        // 6. Contextual prompt or status toast
         if (state.toastText.isNotEmpty()) {
             textPaint.color = Color.rgb(255, 232, 175)
-            textPaint.textSize = u * 0.036f
+            textPaint.textSize = u * 0.034f
             textPaint.textAlign = Paint.Align.CENTER
             canvas.drawText(state.toastText, w * 0.5f, h * 0.78f, textPaint)
         } else if (state.nearbyPrompt.isNotEmpty()) {
             textPaint.color = Color.rgb(125, 240, 255)
-            textPaint.textSize = u * 0.036f
+            textPaint.textSize = u * 0.034f
             textPaint.textAlign = Paint.Align.CENTER
             canvas.drawText(state.nearbyPrompt, w * 0.5f, h * 0.78f, textPaint)
         }
 
-        // 7. Death Overlay
         if (state.dead) {
-            fillPaint.color = Color.argb(170, 32, 10, 4)
+            fillPaint.color = Color.argb(175, 30, 10, 4)
             canvas.drawRect(0f, 0f, w, h, fillPaint)
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = Color.rgb(255, 195, 120)
@@ -231,14 +212,14 @@ class HudOverlayView(
 
             textPaint.color = Color.rgb(125, 230, 255)
             textPaint.textSize = u * 0.042f
-            canvas.drawText("[ TAP ANYWHERE TO RESPAWN ON BASIN ROCK ]", w * 0.5f, h * 0.66f, textPaint)
+            canvas.drawText("[ TAP ANYWHERE TO RESPAWN ON HAGGA BASIN ]", w * 0.5f, h * 0.66f, textPaint)
         }
 
         postInvalidateOnAnimation()
     }
 
     private fun drawTitleOverlay(canvas: Canvas, w: Float, h: Float, u: Float) {
-        fillPaint.color = Color.argb(125, 28, 14, 6)
+        fillPaint.color = Color.argb(120, 26, 13, 6)
         canvas.drawRect(0f, 0f, w, h, fillPaint)
 
         textPaint.textAlign = Paint.Align.CENTER
@@ -246,84 +227,130 @@ class HudOverlayView(
         textPaint.textSize = u * 0.095f
         canvas.drawText("ARRAKIS : AWAKENING", w * 0.5f, h * 0.30f, textPaint)
 
-        textPaint.color = Color.rgb(235, 215, 185)
-        textPaint.textSize = u * 0.034f
-        canvas.drawText("LEFT THUMB: MOVE   |   RIGHT DRAG: 360 CAMERA", w * 0.5f, h * 0.46f, textPaint)
-        canvas.drawText("STAY ON ROCKS TO AVOID SHAI-HULUD  •  HARVEST DEW & SPICE BLOWS", w * 0.5f, h * 0.54f, textPaint)
-        canvas.drawText("USE SUSPENSOR BELT TO GLIDE  •  COLLECT 3 SALVAGE TO BUILD STILLTENT", w * 0.5f, h * 0.62f, textPaint)
+        textPaint.color = Color.rgb(238, 218, 188)
+        textPaint.textSize = u * 0.033f
+        canvas.drawText("1.7 KM OPEN DESERT  •  MESAS, ARCHES & WINDTRAP RUINS", w * 0.5f, h * 0.44f, textPaint)
+        canvas.drawText("LEFT THUMB: MOVE  |  RIGHT DRAG: CAMERA  |  HOLD GLIDE: SUSPENSOR BELT", w * 0.5f, h * 0.53f, textPaint)
+        canvas.drawText("CROSS OPEN SAND FOR SPICE BLOWS  •  SCAVENGE WRECKS TO BUILD STILLTENTS", w * 0.5f, h * 0.61f, textPaint)
 
         textPaint.color = Color.rgb(120, 235, 255)
         textPaint.textSize = u * 0.048f
-        canvas.drawText("[ TAP TO ENTER THE DESERT ]", w * 0.5f, h * 0.78f, textPaint)
+        canvas.drawText("[ TAP TO ENTER ARRAKIS ]", w * 0.5f, h * 0.78f, textPaint)
     }
 
     private fun drawVitalsPanel(canvas: Canvas, u: Float, state: DuneRenderer.HudState) {
-        val x0 = u * 0.04f
-        val y0 = u * 0.04f
-        val barW = u * 0.36f
-        val barH = u * 0.024f
+        val x0 = u * 0.038f
+        var y = u * 0.056f
+        val barW = u * 0.34f
+        val barH = u * 0.021f
 
-        // Water Bar
         textPaint.textAlign = Paint.Align.LEFT
-        textPaint.textSize = u * 0.026f
+        textPaint.textSize = u * 0.024f
+
+        // Water
         textPaint.color = Color.rgb(135, 228, 255)
-        canvas.drawText("WATER ${state.water.toInt()}%", x0, y0 + u * 0.022f, textPaint)
+        canvas.drawText("WATER ${state.water.toInt()}%", x0, y, textPaint)
+        y += u * 0.008f
+        drawBar(canvas, x0, y, barW, barH, state.water / 100f, if (state.water < 25f) Color.rgb(255, 85, 70) else Color.rgb(55, 195, 245))
+        y += barH + u * 0.032f
 
-        val wy = y0 + u * 0.032f
-        fillPaint.color = Color.argb(130, 10, 20, 28)
-        rectF.set(x0, wy, x0 + barW, wy + barH)
-        canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
-        fillPaint.color = if (state.water < 25f) Color.rgb(255, 90, 75) else Color.rgb(55, 195, 245)
-        rectF.set(x0, wy, x0 + barW * (state.water / 100f).coerceIn(0f, 1f), wy + barH)
-        canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
-
-        // Sun Heat / Shade Bar
-        val hyLabel = wy + barH + u * 0.036f
+        // Heat / Shade
         textPaint.color = if (state.inShade) Color.rgb(145, 245, 175) else Color.rgb(255, 195, 105)
-        val shadeStr = if (state.inShade) "SHADED" else "SUN HEAT ${state.heat.toInt()}%"
-        canvas.drawText(shadeStr, x0, hyLabel, textPaint)
+        canvas.drawText(if (state.inShade) "SHADED" else "SUN HEAT ${state.heat.toInt()}%", x0, y, textPaint)
+        y += u * 0.008f
+        drawBar(canvas, x0, y, barW, barH, state.heat / 100f, Color.rgb(255, 145, 45))
+        y += barH + u * 0.032f
 
-        val hy = hyLabel + u * 0.01f
-        fillPaint.color = Color.argb(130, 28, 16, 8)
-        rectF.set(x0, hy, x0 + barW, hy + barH)
-        canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
-        fillPaint.color = Color.rgb(255, 145, 45)
-        rectF.set(x0, hy, x0 + barW * (state.heat / 100f).coerceIn(0f, 1f), hy + barH)
-        canvas.drawRoundRect(rectF, 6f, 6f, fillPaint)
+        // Suspensor Belt Energy
+        textPaint.color = Color.rgb(155, 225, 255)
+        canvas.drawText("SUSPENSOR ${state.suspensor.toInt()}%", x0, y, textPaint)
+        y += u * 0.008f
+        drawBar(canvas, x0, y, barW, barH * 0.85f, state.suspensor / 100f, Color.rgb(110, 215, 255))
+        y += barH + u * 0.038f
 
-        // Inventory counters
-        val invY = hy + barH + u * 0.044f
-        textPaint.textSize = u * 0.03f
+        // Resources
+        textPaint.textSize = u * 0.028f
         textPaint.color = Color.rgb(228, 145, 255)
-        canvas.drawText("SPICE ${state.spice}", x0, invY, textPaint)
+        canvas.drawText("SPICE ${state.spice}", x0, y, textPaint)
         textPaint.color = Color.rgb(255, 215, 130)
-        canvas.drawText("SALVAGE ${state.salvage}/3", x0 + u * 0.22f, invY, textPaint)
+        canvas.drawText("SALVAGE ${state.salvage}/3", x0 + u * 0.21f, y, textPaint)
     }
 
-    private fun drawWormSignBar(canvas: Canvas, w: Float, u: Float, state: DuneRenderer.HudState) {
-        val cx = w * 0.5f
-        val topY = u * 0.032f
-        val boxW = u * 0.56f
-        val boxH = u * 0.075f
+    private fun drawBar(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, frac: Float, color: Int) {
+        fillPaint.color = Color.argb(125, 16, 14, 14)
+        rectF.set(x, y, x + w, y + h)
+        canvas.drawRoundRect(rectF, 5f, 5f, fillPaint)
+        fillPaint.color = color
+        rectF.set(x, y, x + w * frac.coerceIn(0f, 1f), y + h)
+        canvas.drawRoundRect(rectF, 5f, 5f, fillPaint)
+    }
 
-        fillPaint.color = Color.argb(120, 24, 12, 6)
+    private fun drawCompassAndWormSign(canvas: Canvas, w: Float, u: Float, state: DuneRenderer.HudState) {
+        val cx = w * 0.5f
+
+        // 1. Sleek Top Compass Tape
+        val compY = u * 0.044f
+        val compHalfW = u * 0.34f
+        strokePaint.strokeWidth = 2f
+        strokePaint.color = Color.argb(120, 240, 200, 140)
+        canvas.drawLine(cx - compHalfW, compY + u * 0.012f, cx + compHalfW, compY + u * 0.012f, strokePaint)
+
+        val dirs = arrayOf("N" to 0f, "NE" to 0.785f, "E" to 1.571f, "SE" to 2.356f, "S" to 3.142f, "SW" to -2.356f, "W" to -1.571f, "NW" to -0.785f)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = u * 0.024f
+        for ((label, ang) in dirs) {
+            val diff = wrapPi(ang - state.camYaw)
+            if (abs(diff) < 1.15f) {
+                val px = cx + (diff / 1.15f) * compHalfW
+                textPaint.color = if (label == "N") Color.rgb(255, 200, 110) else Color.argb(200, 235, 215, 185)
+                canvas.drawText(label, px, compY, textPaint)
+            }
+        }
+
+        // Compass pip for nearest active Spice Blow
+        var bestSpiceDist = Float.MAX_VALUE
+        var bestSpiceAng = 0f
+        for (n in renderer.nodesSnapshot) {
+            if (!n.active || n.type != WorldGen.NodeType.SPICE) continue
+            val dx = n.x - state.playerX
+            val dz = n.z - state.playerZ
+            val d = hypot(dx, dz)
+            if (d < bestSpiceDist) {
+                bestSpiceDist = d
+                bestSpiceAng = atan2(dx, -dz)
+            }
+        }
+        if (bestSpiceDist < 500f) {
+            val diff = wrapPi(bestSpiceAng - state.camYaw)
+            if (abs(diff) < 1.15f) {
+                val px = cx + (diff / 1.15f) * compHalfW
+                fillPaint.color = Color.rgb(228, 110, 255)
+                canvas.drawCircle(px, compY + u * 0.012f, 5.5f, fillPaint)
+            }
+        }
+
+        // 2. Seismic Worm-Sign Box
+        val topY = u * 0.070f
+        val boxW = u * 0.52f
+        val boxH = u * 0.062f
+
+        fillPaint.color = Color.argb(115, 24, 12, 6)
         rectF.set(cx - boxW * 0.5f, topY, cx + boxW * 0.5f, topY + boxH)
-        canvas.drawRoundRect(rectF, 12f, 12f, fillPaint)
+        canvas.drawRoundRect(rectF, 10f, 10f, fillPaint)
 
         val isDanger = state.wormThreat > 0.55f || state.wormActive
-        strokePaint.strokeWidth = 2.5f
+        strokePaint.strokeWidth = 2.2f
         strokePaint.color = when {
-            state.wormActive -> Color.rgb(255, 55, 45)
+            state.wormActive -> Color.rgb(255, 50, 40)
             !state.onRock -> Color.rgb(255, 175, 75)
-            else -> Color.argb(160, 180, 160, 125)
+            else -> Color.argb(150, 175, 160, 125)
         }
-        canvas.drawRoundRect(rectF, 12f, 12f, strokePaint)
+        canvas.drawRoundRect(rectF, 10f, 10f, strokePaint)
 
-        // Seismic waveform (signature Dune: Awakening indicator!)
         val midY = topY + boxH * 0.52f
-        val amp = if (state.onRock && !state.wormActive) 2f else (4f + state.wormThreat * boxH * 0.42f)
+        val amp = if (state.onRock && !state.wormActive) 1.8f else (3.5f + state.wormThreat * boxH * 0.42f)
         wavePath.reset()
-        val steps = 36
+        val steps = 34
         for (i in 0..steps) {
             val t = i.toFloat() / steps
             val px = (cx - boxW * 0.44f) + t * (boxW * 0.88f)
@@ -332,7 +359,7 @@ class HudOverlayView(
             val py = midY + sin(t * freq + uiTime * (3f + state.wormThreat * 9f)) * amp * env
             if (i == 0) wavePath.moveTo(px, py) else wavePath.lineTo(px, py)
         }
-        strokePaint.strokeWidth = if (isDanger) 4f else 2.6f
+        strokePaint.strokeWidth = if (isDanger) 3.8f else 2.4f
         strokePaint.color = when {
             state.wormActive -> Color.rgb(255, 45, 35)
             state.wormThreat > 0.5f -> Color.rgb(255, 110, 45)
@@ -341,32 +368,38 @@ class HudOverlayView(
         }
         canvas.drawPath(wavePath, strokePaint)
 
-        // Zone label below box
+        // Region + zone status line
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = u * 0.025f
-        val label = when {
-            state.wormActive -> "!! SHAI-HULUD BREACH - GET TO ROCK !!"
-            state.wormThreat > 0.55f -> "WORM SIGN RISING"
-            state.onRock -> "SAFE : BEDROCK OUTCROP"
-            else -> "OPEN SAND : WORM TERRITORY"
+        textPaint.textSize = u * 0.023f
+        val status = when {
+            state.wormActive -> "!! SHAI-HULUD HUNTING - REACH ROCK !!"
+            state.wormThreat > 0.55f -> "${state.regionName} • WORM SIGN RISING"
+            state.onRock -> "${state.regionName} • SAFE ROCK"
+            else -> "${state.regionName} • OPEN SAND"
         }
         textPaint.color = strokePaint.color
-        canvas.drawText(label, cx, topY + boxH + u * 0.032f, textPaint)
+        canvas.drawText(status, cx, topY + boxH + u * 0.028f, textPaint)
+    }
+
+    private fun wrapPi(a: Float): Float {
+        var r = a
+        while (r > PI) r -= (2.0 * PI).toFloat()
+        while (r < -PI) r += (2.0 * PI).toFloat()
+        return r
     }
 
     private fun drawRadar(canvas: Canvas, w: Float, u: Float, state: DuneRenderer.HudState) {
-        val r = u * 0.135f
-        val cx = w - u * 0.04f - r
-        val cy = u * 0.04f + r
-        val range = 135f
+        val r = u * 0.138f
+        val cx = w - u * 0.038f - r
+        val cy = u * 0.038f + r
+        val range = 260f
 
         fillPaint.color = Color.argb(145, 24, 14, 8)
         canvas.drawCircle(cx, cy, r, fillPaint)
-        strokePaint.strokeWidth = 2.5f
-        strokePaint.color = Color.argb(175, 235, 185, 115)
+        strokePaint.strokeWidth = 2.2f
+        strokePaint.color = Color.argb(170, 235, 185, 115)
         canvas.drawCircle(cx, cy, r, strokePaint)
 
-        // Rotate radar to camera heading
         val cosY = cos(-state.camYaw)
         val sinY = sin(-state.camYaw)
 
@@ -381,11 +414,11 @@ class HudOverlayView(
         }
 
         // Rock safe islands
-        fillPaint.color = Color.argb(125, 170, 145, 115)
+        fillPaint.color = Color.argb(135, 172, 145, 112)
         for (isl in WorldGen.islands) {
             val pt = toRadar(isl.x, isl.z) ?: continue
             val rr = (isl.radius / range) * r
-            canvas.drawCircle(pt.first, pt.second, rr.coerceAtLeast(3f), fillPaint)
+            canvas.drawCircle(pt.first, pt.second, rr.coerceAtLeast(3.2f), fillPaint)
         }
 
         // Nodes
@@ -398,7 +431,7 @@ class HudOverlayView(
                 WorldGen.NodeType.SALVAGE -> Color.rgb(255, 205, 85)
                 WorldGen.NodeType.SHELTER -> Color.rgb(95, 255, 145)
             }
-            val dotR = if (n.type == WorldGen.NodeType.SPICE) 4.8f else 3.4f
+            val dotR = if (n.type == WorldGen.NodeType.SPICE) 4.6f else 3.2f
             canvas.drawCircle(pt.first, pt.second, dotR, fillPaint)
         }
 
@@ -411,22 +444,28 @@ class HudOverlayView(
             }
         }
 
-        // Player arrow at center
+        // Player dot
         fillPaint.color = Color.WHITE
         canvas.drawCircle(cx, cy, 4f, fillPaint)
+
+        // Coordinates beneath radar
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = u * 0.020f
+        textPaint.color = Color.argb(190, 235, 205, 165)
+        canvas.drawText("${state.playerX.toInt()}E  ${(-state.playerZ).toInt()}N", cx, cy + r + u * 0.026f, textPaint)
     }
 
     private fun drawJoystick(canvas: Canvas, u: Float) {
         val baseR = u * 0.14f
-        val knobR = u * 0.056f
-        val cx = if (joyPointerId != -1) joyOriginX else u * 0.21f
-        val cy = if (joyPointerId != -1) joyOriginY else height - u * 0.22f
+        val knobR = u * 0.055f
+        val cx = if (joyPointerId != -1) joyOriginX else u * 0.20f
+        val cy = if (joyPointerId != -1) joyOriginY else height - u * 0.21f
         val kx = if (joyPointerId != -1) joyKnobX else cx
         val ky = if (joyPointerId != -1) joyKnobY else cy
 
         fillPaint.color = Color.argb(if (joyPointerId != -1) 70 else 35, 255, 225, 175)
         canvas.drawCircle(cx, cy, baseR, fillPaint)
-        strokePaint.strokeWidth = 2.5f
+        strokePaint.strokeWidth = 2.4f
         strokePaint.color = Color.argb(135, 255, 220, 165)
         canvas.drawCircle(cx, cy, baseR, strokePaint)
 
@@ -451,12 +490,12 @@ class HudOverlayView(
         }
         canvas.drawCircle(btn.cx, btn.cy, btn.r, fillPaint)
 
-        strokePaint.strokeWidth = if (active) 4f else 2.5f
+        strokePaint.strokeWidth = if (active) 3.8f else 2.4f
         strokePaint.color = if (active) accent else Color.argb(165, 240, 200, 145)
         canvas.drawCircle(btn.cx, btn.cy, btn.r, strokePaint)
 
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = u * 0.028f
+        textPaint.textSize = u * 0.027f
         textPaint.color = Color.WHITE
         canvas.drawText(label, btn.cx, btn.cy + u * 0.01f, textPaint)
     }

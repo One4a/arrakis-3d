@@ -1,15 +1,36 @@
 package com.dune.arrakis
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.random.Random
 
 object WorldGen {
 
-    data class RockIsland(val x: Float, val z: Float, val radius: Float, val height: Float, val seed: Float)
-    data class Crag(val x: Float, val z: Float, val radius: Float, val height: Float, val rotY: Float)
+    const val WORLD_LIMIT = 850f
+
+    data class RockIsland(
+        val x: Float,
+        val z: Float,
+        val radius: Float,
+        val height: Float,
+        val seed: Float,
+        val isMesa: Boolean
+    )
+
+    enum class LandmarkType { MESA, CRAG, ARCH, WINDTRAP }
+    data class Landmark(
+        val type: LandmarkType,
+        val x: Float,
+        val z: Float,
+        val radius: Float,
+        val height: Float,
+        val rotY: Float
+    )
 
     enum class NodeType { SPICE, DEW, SALVAGE, SHELTER }
     data class WorldNode(
@@ -20,96 +41,171 @@ object WorldGen {
         var respawnTimer: Float = 0f
     )
 
-    // Deterministic rock safe-zone islands across the Hagga-style desert basin
-    val islands = listOf(
-        RockIsland(0f, 0f, 16f, 2.6f, 1.1f),          // Spawn plateau
-        RockIsland(-54f, -46f, 20f, 4.8f, 2.3f),
-        RockIsland(58f, -52f, 18f, 4.2f, 3.7f),
-        RockIsland(8f, -108f, 24f, 6.0f, 4.9f),
-        RockIsland(-92f, 22f, 22f, 5.2f, 6.1f),
-        RockIsland(95f, 30f, 19f, 4.5f, 7.4f),
-        RockIsland(-42f, 84f, 21f, 5.0f, 8.2f),
-        RockIsland(50f, 92f, 17f, 3.9f, 9.5f),
-        RockIsland(-118f, -110f, 26f, 6.5f, 10.7f),
-        RockIsland(115f, -118f, 23f, 5.8f, 11.9f),
-        RockIsland(0f, 152f, 24f, 5.6f, 13.1f),
-        RockIsland(-150f, -20f, 25f, 6.2f, 14.3f),
-        RockIsland(155f, -18f, 22f, 5.4f, 15.6f)
-    )
+    val islands: List<RockIsland> = buildList {
+        val rng = Random(1965)
+        // 0: Spawn basin plateau
+        add(RockIsland(0f, 0f, 26f, 3.2f, 1.1f, false))
 
-    val crags: List<Crag> = buildList {
-        for (isl in islands) {
-            val count = 4
-            for (i in 0 until count) {
-                val ang = isl.seed * 2.1f + i * (2f * PI.toFloat() / count)
-                val dist = isl.radius * (0.38f + (i % 2) * 0.25f)
+        // Nearby starter islands so the horizon immediately has dramatic silhouettes
+        add(RockIsland(-88f, -72f, 34f, 6.2f, 2.4f, true))
+        add(RockIsland(96f, -68f, 30f, 5.4f, 3.7f, false))
+        add(RockIsland(12f, -155f, 40f, 8.0f, 4.9f, true))
+        add(RockIsland(-105f, 78f, 32f, 5.8f, 6.1f, false))
+        add(RockIsland(112f, 86f, 36f, 6.8f, 7.3f, true))
+
+        // Scatter 30 more huge outcrops across the 1.7km x 1.7km desert
+        var attempts = 0
+        while (size < 36 && attempts < 1800) {
+            attempts++
+            val ix = (rng.nextFloat() * 2f - 1f) * 760f
+            val iz = (rng.nextFloat() * 2f - 1f) * 760f
+            val rad = 24f + rng.nextFloat() * 32f
+            val ok = none { other ->
+                val dx = ix - other.x
+                val dz = iz - other.z
+                val minGap = rad + other.radius + 54f
+                dx * dx + dz * dz < minGap * minGap
+            }
+            if (ok) {
+                val h = 4.5f + rng.nextFloat() * 9.5f
+                val mesa = rng.nextFloat() < 0.48f
+                add(RockIsland(ix, iz, rad, h, rng.nextFloat() * 40f, mesa))
+            }
+        }
+    }
+
+    val landmarks: List<Landmark> = buildList {
+        val rng = Random(10191)
+        islands.forEachIndexed { idx, isl ->
+            // Flat-topped eroded mesas
+            val mesaCount = if (isl.isMesa) 2 else 1
+            for (m in 0 until mesaCount) {
+                val ang = isl.seed * 1.7f + m * 2.8f + rng.nextFloat() * 0.5f
+                val dist = isl.radius * (0.28f + m * 0.25f)
+                val mx = isl.x + cos(ang) * dist
+                val mz = isl.z + sin(ang) * dist
+                if (hypot(mx, mz - 4f) < 16f) continue
+                val mr = 5.5f + rng.nextFloat() * 6.5f
+                val mh = 9.0f + rng.nextFloat() * 13.5f
+                add(Landmark(LandmarkType.MESA, mx, mz, mr, mh, rng.nextFloat() * 360f))
+            }
+
+            // Sculpted rock crags around island perimeter
+            for (c in 0 until 3) {
+                val ang = isl.seed * 2.9f + c * (2f * PI.toFloat() / 3f) + 0.4f
+                val dist = isl.radius * (0.58f + (c % 2) * 0.16f)
                 val cx = isl.x + cos(ang) * dist
                 val cz = isl.z + sin(ang) * dist
-                // Keep spawn point (0,0) clear
-                if (cx * cx + cz * cz < 36f) continue
-                val h = 5.5f + ((isl.seed * 7f + i * 3.1f) % 9.5f)
-                val r = 2.0f + ((isl.seed * 3f + i * 1.7f) % 2.8f)
-                add(Crag(cx, cz, r, h, ang * 57.3f))
+                if (hypot(cx, cz - 4f) < 14f) continue
+                val cr = 2.6f + rng.nextFloat() * 3.0f
+                val ch = 5.5f + rng.nextFloat() * 8.5f
+                add(Landmark(LandmarkType.CRAG, cx, cz, cr, ch, rng.nextFloat() * 360f))
+            }
+
+            // Natural sandstone arches you can pass underneath
+            if (idx % 3 == 1) {
+                val ang = isl.seed * 4.1f
+                val ax = isl.x + cos(ang) * (isl.radius * 0.72f)
+                val az = isl.z + sin(ang) * (isl.radius * 0.72f)
+                add(Landmark(LandmarkType.ARCH, ax, az, 1.35f, 1.15f, ang * 57.3f))
+            }
+
+            // Brutalist ruined Imperial Windtrap towers as long-range horizon landmarks
+            if (idx == 0 || idx % 4 == 2) {
+                val ang = if (idx == 0) -0.95f else isl.seed * 1.3f
+                val dist = if (idx == 0) 15f else isl.radius * 0.35f
+                val wx = isl.x + cos(ang) * dist
+                val wz = isl.z + sin(ang) * dist
+                val wh = if (idx == 0) 14.5f else 16f + rng.nextFloat() * 8f
+                add(Landmark(LandmarkType.WINDTRAP, wx, wz, 3.6f, wh, rng.nextFloat() * 360f))
             }
         }
     }
 
     fun createInitialNodes(): MutableList<WorldNode> {
         val list = ArrayList<WorldNode>()
-        // Dew plants tucked along rock edges
+        val rng = Random(2026)
+
         for (isl in islands) {
+            // Dew agave clusters along shaded rocky margins
             for (i in 0 until 2) {
-                val a = isl.seed * 3.7f + i * 2.9f
+                val a = isl.seed * 3.1f + i * 2.7f + 0.5f
                 val d = isl.radius * 0.72f
                 list.add(WorldNode(NodeType.DEW, isl.x + cos(a) * d, isl.z + sin(a) * d))
             }
-            // Salvage near outer rim
-            val sa = isl.seed * 1.9f + 1.1f
-            val sd = isl.radius * 0.92f
+            // Crashed Ornithopter salvage near outer rock edges
+            val sa = isl.seed * 1.8f + 1.4f
+            val sd = isl.radius * 0.96f
             list.add(WorldNode(NodeType.SALVAGE, isl.x + cos(sa) * sd, isl.z + sin(sa) * sd))
         }
 
-        // High-risk Spice Blows out in deep open sand
-        val spiceCoords = listOf(
-            -6f to -54f, 34f to -28f, -38f to -14f, 24f to -82f,
-            -64f to -86f, 68f to -90f, -26f to 42f, 44f to 44f,
-            -84f to -34f, 88f to -24f, 12f to 68f, -86f to 74f,
-            96f to 78f, -18f to -145f, 62f to -148f
-        )
-        for ((sx, sz) in spiceCoords) {
-            list.add(WorldNode(NodeType.SPICE, sx, sz))
+        // 44 Deep-Sand Spice Blows scattered across the open erg
+        var spiceAdded = 0
+        var tries = 0
+        while (spiceAdded < 44 && tries < 1500) {
+            tries++
+            val sx = if (spiceAdded < 4) {
+                // Guarantee a few spice blows within first 120m so players see them right away
+                val a = spiceAdded * 1.55f + 0.35f
+                cos(a) * (62f + spiceAdded * 16f)
+            } else {
+                (rng.nextFloat() * 2f - 1f) * 780f
+            }
+            val sz = if (spiceAdded < 4) {
+                val a = spiceAdded * 1.55f + 0.35f
+                sin(a) * (62f + spiceAdded * 16f)
+            } else {
+                (rng.nextFloat() * 2f - 1f) * 780f
+            }
+            if (rockFactor(sx, sz) < 0.08f) {
+                list.add(WorldNode(NodeType.SPICE, sx, sz))
+                spiceAdded++
+            }
         }
         return list
+    }
+
+    fun getRegionName(x: Float, z: Float): String {
+        val r = hypot(x, z)
+        return when {
+            r < 145f -> "HAGGA SOUTH BASIN"
+            x > 300f -> "EASTERN SHIELD WALL"
+            x < -300f -> "THE WESTERN ERG"
+            z < -160f -> "VERMILLIUS GAP"
+            z > 160f -> "SOUTHERN SPICE FLATS"
+            else -> "DEEP OPEN SAND"
+        }
     }
 
     fun rockFactor(x: Float, z: Float): Float {
         var best = 0f
         for (isl in islands) {
+            val maxR = isl.radius * 1.42f
             val dx = x - isl.x
+            if (abs(dx) > maxR) continue
             val dz = z - isl.z
+            if (abs(dz) > maxR) continue
             val dSq = dx * dx + dz * dz
-            val maxR = isl.radius * 1.45f
             if (dSq > maxR * maxR) continue
 
             val dist = sqrt(dSq)
             val ang = atan2(dz, dx)
-            // Organic jagged coastline rather than a circle
-            val edgeNoise =
+            val edge =
                 sin(ang * 3f + isl.seed) * 0.16f +
                 cos(ang * 5f - isl.seed * 1.7f) * 0.09f
-            val effRadius = isl.radius * (1f + edgeNoise)
-            val f = smoothstep(effRadius * 1.18f, effRadius * 0.76f, dist)
+            val effR = isl.radius * (1f + edge)
+            val f = smoothstep(effR * 1.18f, effR * 0.72f, dist)
             if (f > best) best = f
         }
         return best
     }
 
     fun duneHeight(x: Float, z: Float): Float {
-        // Large wind-swept sweeping erg dunes
-        val ridge1 = sin(x * 0.042f + z * 0.028f) * 3.4f
-        val ridge2 = cos(x * 0.024f - z * 0.052f) * 2.5f
-        val crest = sin(x * 0.085f + z * 0.065f + sin(z * 0.03f) * 1.5f) * 1.15f
-        return ridge1 + ridge2 + crest
+        // Grand sweeping erg dunes rather than small choppy bumps
+        val swell1 = sin(x * 0.021f + z * 0.014f) * 5.6f
+        val swell2 = cos(x * 0.013f - z * 0.026f) * 4.1f
+        val ridge = sin(x * 0.052f + z * 0.039f + sin(z * 0.017f) * 1.8f) * 1.55f
+        return swell1 + swell2 + ridge
     }
 
     fun getHeight(x: Float, z: Float): Float {
@@ -117,31 +213,33 @@ object WorldGen {
         var rockElev = dune
         var maxBlend = 0f
         for (isl in islands) {
+            val maxR = isl.radius * 1.42f
             val dx = x - isl.x
+            if (abs(dx) > maxR) continue
             val dz = z - isl.z
+            if (abs(dz) > maxR) continue
             val dSq = dx * dx + dz * dz
-            val maxR = isl.radius * 1.45f
             if (dSq > maxR * maxR) continue
 
             val dist = sqrt(dSq)
             val ang = atan2(dz, dx)
-            val edgeNoise =
+            val edge =
                 sin(ang * 3f + isl.seed) * 0.16f +
                 cos(ang * 5f - isl.seed * 1.7f) * 0.09f
-            val effRadius = isl.radius * (1f + edgeNoise)
-            val f = smoothstep(effRadius * 1.2f, effRadius * 0.72f, dist)
+            val effR = isl.radius * (1f + edge)
+            val f = smoothstep(effR * 1.22f, effR * 0.68f, dist)
             if (f > maxBlend) {
                 maxBlend = f
-                val rockyBumps = sin(x * 0.25f) * cos(z * 0.23f) * 0.65f
-                val mesa = isl.height + rockyBumps
-                rockElev = dune * (1f - f) + mesa * f
+                val strataBump = sin(x * 0.18f) * cos(z * 0.17f) * 0.75f
+                val plateau = isl.height + strataBump
+                rockElev = dune * (1f - f) + plateau * f
             }
         }
         return rockElev
     }
 
     fun getNormal(x: Float, z: Float, out: FloatArray) {
-        val eps = 0.75f
+        val eps = 1.0f
         val hL = getHeight(x - eps, z)
         val hR = getHeight(x + eps, z)
         val hD = getHeight(x, z - eps)
